@@ -252,7 +252,7 @@ constexpr Variant kVariants[] = {
 bool VariantsOnDisk(const std::string& name) {
   std::error_code ec;
   for (const Variant& v : kVariants) {
-    if (name == v.shader && !fs::exists(SpirvDirPath() / (name + v.suffix + ".spv"), ec)) return false;
+    if (name == v.shader && !fs::exists(SpirvDirPath() / (SpirvCacheStem(name + v.suffix) + ".spv"), ec)) return false;
   }
   return true;
 }
@@ -283,7 +283,7 @@ bool CompileVariants(const std::string& name, const fs::path& hlsl) {
     }
     const fs::path out = CacheDir() / (name + v.suffix + ".hlsl");
     std::ofstream(out) << text;
-    ok = CompileHlsl(out, name + v.suffix, name.rfind("ps_", 0) == 0) && ok;
+    ok = CompileHlsl(out, SpirvCacheStem(name + v.suffix), name.rfind("ps_", 0) == 0) && ok;
   }
   return ok;
 }
@@ -311,7 +311,7 @@ bool Compile(const std::string& name) {
 #endif
   // Variants first: the backend retries every missing shader once the base .spv appears.
   if (!CompileVariants(name, hlsl)) return false;
-  return CompileHlsl(hlsl, name, pixel);
+  return CompileHlsl(hlsl, SpirvCacheStem(name), pixel);
 }
 
 void Worker() {
@@ -327,11 +327,11 @@ void Worker() {
     {
       std::lock_guard lock(g_mutex);
       (ok ? g_present : g_failed_names).insert(name);
+      if (ok) g_generation.fetch_add(1, std::memory_order_release);
       g_pending.fetch_sub(1, std::memory_order_relaxed);
     }
     g_done_cv.notify_all();
     if (ok) {
-      g_generation.fetch_add(1, std::memory_order_release);
       uint32_t n = g_ok.fetch_add(1) + 1;
       if (n <= 5 || n % 50 == 0) REXLOG_INFO("[native] compiled {} new shaders (latest {})", n, name);
     } else {
@@ -424,9 +424,14 @@ static void IntakeWorker() {
       g_intake.pop_front();
     }
     std::error_code ec;
+    const bool compile = REXCVAR_GET(gtav_native_compile);
+    const fs::path spirv = SpirvDirPath();
     // A fresh install starts with an empty (or no) SPIR-V dir: every shader is compiled here.
-    fs::create_directories(SpirvDirPath(), ec);
-    if (fs::exists(SpirvDirPath() / (item.name + ".spv"), ec) && VariantsOnDisk(item.name)) {
+    fs::create_directories(spirv, ec);
+    const bool present = FindSpirvCacheStem(item.name, !compile, [&](const std::string& stem) {
+      return fs::exists(spirv / (stem + ".spv"), ec);
+    });
+    if (present && (!compile || VariantsOnDisk(item.name))) {
       {
         std::lock_guard lock(g_mutex);
         g_present.insert(item.name);
@@ -443,7 +448,7 @@ static void IntakeWorker() {
         std::fclose(f);
       }
     }
-    if (REXCVAR_GET(gtav_native_compile)) {
+    if (compile) {
       Enqueue(item.name);
     } else {
       {

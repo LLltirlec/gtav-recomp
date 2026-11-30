@@ -111,6 +111,8 @@ void OnCreate(const uint8_t* base, uint32_t container, uint32_t object, bool pix
   uint32_t header = be32(c + 0x18);
   uint32_t ucode_offset = be32(c + 4) + be32(c + header), ucode_size = be32(c + header + 4);
   uint64_t ucode_hash = ucode_offset + ucode_size <= size ? XXH3_64bits(c + ucode_offset, ucode_size) : 0;
+  // Register the shader with the compiler before a draw can look up its hash.
+  OnShaderCreated(c, size, hash, pixel);
   {
     std::lock_guard lock(g_mutex);
     g_object_hash[object] = hash;
@@ -121,7 +123,6 @@ void OnCreate(const uint8_t* base, uint32_t container, uint32_t object, bool pix
     g_ucode_container[ucode_hash] = hash;
     g_generation.fetch_add(1, std::memory_order_release);
   }
-  OnShaderCreated(c, size, hash, pixel);
   uint32_t created = g_created.fetch_add(1, std::memory_order_relaxed);
   if (created < 4) {
     // Layout discovery: which object field points at the (physical) microcode copy?

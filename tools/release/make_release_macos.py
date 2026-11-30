@@ -180,6 +180,7 @@ def main():
         (sdk_install / "lib" / "librexruntime.dylib", "librexruntime.dylib", True),
         (sdk_install / "lib" / "librexgpu-xenos.dylib", "librexgpu-xenos.dylib", True),
         (sdk_install / "bin" / "rexglue", "rexglue", True),  # rpath @loader_path: librexruntime
+        (REPO / "gtav/mods/Script.xsc", "mods/Script.xsc", False),
         (sdk_install / "lib" / "libvulkan.1.dylib", "vulkan/lib/libvulkan.1.dylib", True),
         (sdk_install / "lib" / "libMoltenVK.dylib", "vulkan/lib/libMoltenVK.dylib", True),
         (sdk_install / "share" / "vulkan" / "icd.d" / "MoltenVK_icd.json",
@@ -204,6 +205,12 @@ def main():
         (REPO / "gtav" / "gtav_manifest.toml", "tools/game_dll/gtav_manifest.toml", False),
         (REPO / "tools" / "game_dll" / "codegen.partition.json", "tools/game_dll/codegen.partition.json", False),
     ]
+    strip_files = ["gtav_fast", "librexruntime.dylib", "librexgpu-xenos.dylib",
+                   "rexglue", "tools/shaders/XenosRecomp"]
+    tracy = sdk_install / "lib" / "libTracyClient.dylib"
+    if tracy.is_file():
+        files.append((tracy, tracy.name, True))
+        strip_files.append(tracy.name)
     for src, rel, exe in files:
         copy(src, pkg / rel, exe)
     copy(Path(a.expected), pkg / "tools/game_dll/expected.txt")
@@ -212,9 +219,8 @@ def main():
                     ignore=shutil.ignore_patterns("*.md", "*.txt", ".*"))
     thin(pkg / "tools/shaders/lib/libdxcompiler.dylib")
     # libvulkan finds MoltenVK through the ICD manifest next to it (as in the dev build tree).
-    subprocess.run(["strip", "-S", "-x"] + [str(pkg / f) for f in
-                    ("gtav_fast", "librexruntime.dylib", "librexgpu-xenos.dylib",
-                     "rexglue", "tools/shaders/XenosRecomp")], check=True, capture_output=True)
+    subprocess.run(["strip", "-S", "-x", *(str(pkg / f) for f in strip_files)],
+                   check=True, capture_output=True)
 
     ios_dir = None
     if a.ios_shell:  # tools/ios/make_shell.sh output: the iPhone step's inputs (install.cpp RunIphone)

@@ -232,6 +232,13 @@ Release scripts: `tools/release/build_release_macos.sh` (+ `IOS_SHELL=1` for the
 `tools/release/make_release.py` (Windows), `tools/release/make_release_linux.py`; phone shells:
 `tools/ios/make_shell.sh`, `tools/android/make_shell.sh`.
 
+## Bundled trainer on macOS
+
+The macOS package starts the author’s unmodified RAGE Script ASM Menu 1.0 Xbox 360 script when
+the player enters Story Mode. The script is provided under GPL-3.0. See the
+[author’s release](https://github.com/NativeFunction/GTA-V-Console-RAGE-Script-ASM-Menu/releases/tag/1.0)
+and [corresponding source](https://github.com/NativeFunction/GTA-V-Console-RAGE-Script-ASM-Menu/tree/1.0).
+
 ## Repository layout
 
 - `gtav/`: the game project: CMake, manifest of entry points, `src/` hooks, fixes and the native

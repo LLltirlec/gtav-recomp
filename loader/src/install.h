@@ -56,6 +56,9 @@ bool RunAndroidBuild(const std::filesystem::path& root, const std::filesystem::p
 
 // root = the folder holding the launcher, gtav_fast.exe and tools\ (Linux: gtav_fast, tools/).
 bool IsInstalled(const std::filesystem::path& root);
+#ifdef __APPLE__
+bool IsMacRuntimeCurrent(const std::filesystem::path& root, const std::filesystem::path& home);
+#endif
 bool RunInstall(const std::filesystem::path& root, const InstallInputs& in, InstallUi& ui,
                 std::wstring* error);
 // macOS: root is the read-only package inside the app, home the game folder everything made goes

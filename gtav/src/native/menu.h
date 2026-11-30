@@ -7,12 +7,17 @@
 #include <string>
 
 struct ImDrawData;
+namespace rex::system {
+class AchievementManager;
+}
 
 namespace gtav::native::menu {
 
 // Window thread. Coordinates are window pixels; buttons 0 left, 1 right, 2 middle.
 void OnEscape();
+void OnGuide();
 bool IsOpen();
+bool IsGuideOpen();
 void OnMouseMove(float x, float y);
 void OnMouseButton(int button, bool down);
 void OnMouseWheel(float dy);
@@ -20,6 +25,9 @@ enum class Key { kUp, kDown, kLeft, kRight, kEnter, kSpace, kTab };
 void OnKey(Key key, bool down);
 // A message shown on screen for `seconds` (any thread).
 void SetNotice(const std::string& text, double seconds);
+// The app attaches the SDK's local profile after loading the title and detaches it on shutdown.
+void SetAchievementProfile(rex::system::AchievementManager* manager, std::string profile);
+void QueueAchievementNotice(std::string title, uint32_t gamerscore);
 // F11 / Alt+Enter: flips gtav_fullscreen and saves it (the renderer applies it next frame).
 void ToggleFullscreen();
 

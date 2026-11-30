@@ -17,6 +17,7 @@
 // signed); everything made here goes to the game folder (home): gtav_game.dylib, data/, plus a copy
 // of the runtime (gtav_fast, dylibs, shader tools) so gtav_fast finds gtav_game.dylib next to it.
 #include "install.h"
+#include "../../gtav/src/native/shader_cache_version.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -246,6 +247,18 @@ bool HashFile(const fs::path& p, std::string* hex, uint64_t* size) {
   if (size) *size = total;
   return true;
 }
+
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+static std::string MacRuntimeInterface(const fs::path& root) {
+  const auto dir = root / "tools/game_dll/interface";
+  std::string signature, hash;
+  for (const char* name : {"gtav_game.exports", "gtav_game.undefs", "gtav_hooks.h"}) {
+    if (!HashFile(dir / name, &hash, nullptr)) return {};
+    signature += hash;
+  }
+  return signature;
+}
+#endif
 
 // Writes a file through a .part name and renames it into place when complete.
 #ifdef _WIN32
@@ -692,7 +705,17 @@ class Installer {
     if (!ReviewMismatches()) return false;
     if (!Codegen() || !CheckGenerated() || !Compile() || !Link()) return Fail();
 
-    std::ofstream(home_ / kInstalledMarker) << kInstallVersion << "\n";
+    {
+      std::ofstream marker(home_ / kInstalledMarker);
+      marker << kInstallVersion << "\n";
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+      const auto signature = MacRuntimeInterface(root_);
+      if (signature.empty()) return SetError(L"Could not read the macOS game library interface.");
+      marker << signature << "\n";
+#endif
+      marker.close();
+      if (!marker) return SetError(L"Could not save the installation marker.");
+    }
     fs::remove_all(BuildDir(), ec);
     fs::remove(data_ / L"install_state.txt", ec);
     ui_.Progress(1.0);
@@ -1632,9 +1655,11 @@ class Installer {
     };
     auto one = [&](const std::string& name, const fs::path& bin) {
       const bool pixel = name.rfind("ps_", 0) == 0;
-      const fs::path out = spirv / (name + ".spv"), hlsl = work / (name + ".hlsl"), log = work / (name + ".log");
+      const std::string stem = gtav::native::SpirvCacheStem(name);
+      const fs::path out = spirv / (stem + ".spv"), hlsl = work / (name + ".hlsl"), log = work / (name + ".log");
+      const fs::path tile_out = spirv / (gtav::native::SpirvCacheStem(name + kTileSuffix) + ".spv");
       std::error_code e;
-      if (fs::exists(out, e) && (name != kTileShader || fs::exists(spirv / (name + kTileSuffix + ".spv"), e)))
+      if (fs::exists(out, e) && (name != kTileShader || fs::exists(tile_out, e)))
         return true;
       made++;
       Child xr;
@@ -1652,7 +1677,7 @@ class Installer {
         }
       }
       std::ofstream(hlsl, std::ios::binary | std::ios::trunc) << text;
-      if (!pixel && text.find("= vfetchIndirect(") != std::string::npos) std::ofstream(spirv / (name + ".indirect"));
+      if (!pixel && text.find("= vfetchIndirect(") != std::string::npos) std::ofstream(spirv / (stem + ".indirect"));
       // Variant (shader_compiler.cpp kVariants): every sun-lighting tile takes the penumbra path,
       // and fully shadowed tiles still get the per-pixel sun draw (no light 16x16 squares).
       if (name == kTileShader) {
@@ -1664,7 +1689,7 @@ class Installer {
         }
         fs::path th = work / (name + kTileSuffix + ".hlsl");
         std::ofstream(th, std::ios::binary) << t;
-        if (!dxc(th, spirv / (name + kTileSuffix + ".spv"), true, log)) return false;
+        if (!dxc(th, tile_out, true, log)) return false;
       }
       bool ok = dxc(hlsl, out, pixel, log);
       fs::remove(hlsl, e);
@@ -1881,6 +1906,16 @@ bool IsInstalled(const fs::path& root) {
 }
 
 #ifdef __APPLE__
+#if !TARGET_OS_IPHONE
+bool IsMacRuntimeCurrent(const fs::path& root, const fs::path& home) {
+  if (!IsInstalled(home)) return false;
+  std::ifstream marker(home / kInstalledMarker);
+  std::string version, installed_signature;
+  return std::getline(marker, version) && std::getline(marker, installed_signature) &&
+         !installed_signature.empty() && installed_signature == MacRuntimeInterface(root);
+}
+#endif
+
 bool Preflight(const fs::path& root, std::wstring* error) {
   // The package is arm64 only and its shader compiler (dxc) needs macOS 15.
   char ver[32] = {};
@@ -1936,6 +1971,8 @@ bool SyncRuntime(const fs::path& root, const fs::path& home, std::wstring* error
       if (it->is_regular_file()) files.push_back(fs::relative(it->path(), root));
     }
   }
+  if (fs::is_regular_file(root / "mods/Script.xsc", ec))
+    files.emplace_back("mods/Script.xsc");
   for (const fs::path& rel : files) {
     fs::path src = root / rel, dst = home / rel;
     if (rel.begin()->string() == "tools") dst = home / "tools" / fs::relative(rel, "tools/shaders");

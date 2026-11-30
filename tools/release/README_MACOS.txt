@@ -48,6 +48,9 @@ Later runs: opening GTAV.app starts the game directly. Hold Option while opening
 setup window again (for example after moving your discs, or to repair the install).
 F1 in game opens the settings menu (fullscreen, resolution, frame rate limit, VSync, controls,
 Create bug report); with a controller, RB + Back. Keyboard and mouse use GTA V PC's default keys.
+Press the Xbox or PS button to open the profile and achievements panel over the game.
+Use the D-pad and A / Cross, and press B / Circle to close. F2 also toggles the panel
+if macOS handles the controller's Xbox or PS button itself.
 Keyboard: Space = A, Backspace = B, Return = Start, WASD = left stick, arrows = right stick.
 Logs: <game folder>/data/logs (gtav.log for the game, install.log for setup).
 

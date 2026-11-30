@@ -13,6 +13,7 @@
 #include <imgui.h>
 #include <rex/cvar.h>
 #include <rex/logging.h>
+#include <rex/system/achievement_manager.h>
 
 #include <algorithm>
 #include <chrono>
@@ -20,7 +21,10 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
+#include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -44,13 +48,19 @@ struct Input {
 
 std::mutex g_input_mutex;
 std::vector<Input> g_input;
-std::atomic<bool> g_open{false};
+enum class Panel { kClosed, kSettings, kGuide };
+std::atomic<Panel> g_panel{Panel::kClosed};
+bool g_reset_input = false;  // guarded by g_input_mutex
 bool g_controls_open = false;
 std::mutex g_notice_mutex;
 std::string g_notice;
 std::chrono::steady_clock::time_point g_notice_until{};
 double g_notice_seconds = 0;  // counted from the first frame that shows it (boots take a while)
 std::string g_last_report;
+std::deque<std::string> g_achievement_notices;
+std::mutex g_profile_mutex;
+rex::system::AchievementManager* g_achievements = nullptr;
+std::string g_profile;
 
 ImGuiContext* g_context = nullptr;
 bool g_font_uploaded = false;
@@ -69,13 +79,13 @@ constexpr const char* kSettings[] = {
     "gtav_native_texture_recheck_frames",
     "gtav_native_record_workers",
     "gtav_touch_controls",
+    "gtav_native_render_scale",
     "gtav_touch_scale",
 #if GTAV_MENU_PHONE
     "gtav_native_cube_every",
 #endif
 #if !GTAV_MENU_PHONE
     "gtav_fullscreen",
-    "gtav_native_render_scale",
     "mnk_mouse",
     "mnk_sensitivity",
     "audio_force_stereo",
@@ -119,7 +129,11 @@ void ApplyPreset(bool best) {
 #else
   SetBool("gtav_native_tile_penumbra_all", best);
 #endif
+#if GTAV_MENU_PHONE
+  SetBool("gtav_native_async_pipelines", true);
+#else
   SetBool("gtav_native_async_pipelines", !best);
+#endif
 #if defined(__APPLE__) && TARGET_OS_IPHONE
   // iPhone 13 mini, 11-27, same-run A/B standing: 6 | 4 ms = 21.8 | 22.3 fps, b ahead in 1 of 3
   // report lines. Nothing to gain there, so the tested value stays in both presets.
@@ -158,6 +172,19 @@ void EnsureContext(uint32_t h) {
   ImFontConfig font;
   font.SizePixels = 15.0f * g_scale;
   io.Fonts->AddFontDefault(&font);
+#if defined(__APPLE__) && TARGET_OS_OSX
+  // The built-in font only covers Latin. XDBF achievement strings can be Cyrillic.
+  for (const char* path : {"/System/Library/Fonts/Supplemental/Arial.ttf",
+                           "/System/Library/Fonts/Helvetica.ttc"}) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) continue;
+    ImFontConfig fallback;
+    fallback.MergeMode = true;
+    if (io.Fonts->AddFontFromFileTTF(path, font.SizePixels, &fallback,
+                                     io.Fonts->GetGlyphRangesCyrillic()))
+      break;
+  }
+#endif
   ImGui::StyleColorsDark();
   ImGuiStyle& style = ImGui::GetStyle();
   style.WindowRounding = 6.0f;
@@ -178,9 +205,25 @@ void EnsureContext(uint32_t h) {
 }
 
 void Push(const Input& in) {
-  if (!g_open) return;
   std::lock_guard lock(g_input_mutex);
-  if (g_input.size() < 1024) g_input.push_back(in);
+  if (IsOpen() && g_input.size() < 1024) g_input.push_back(in);
+}
+
+void TogglePanel(Panel requested) {
+  std::lock_guard lock(g_input_mutex);
+  const Panel current = g_panel.load();
+  const bool close = current == requested ||
+                     (requested == Panel::kSettings && current == Panel::kGuide);
+  g_panel = close ? Panel::kClosed : requested;
+  g_input.clear();
+  g_reset_input = true;
+}
+
+void ClosePanel(Panel expected) {
+  std::lock_guard lock(g_input_mutex);
+  if (!g_panel.compare_exchange_strong(expected, Panel::kClosed)) return;
+  g_input.clear();
+  g_reset_input = true;
 }
 
 ImGuiKey ToImGui(Key key) {
@@ -194,6 +237,108 @@ ImGuiKey ToImGui(Key key) {
     case Key::kTab: return ImGuiKey_Tab;
   }
   return ImGuiKey_None;
+}
+
+void DrawAchievements(bool guide) {
+  std::lock_guard lock(g_profile_mutex);
+  if (!g_achievements) {
+    ImGui::TextDisabled("Local profile is loading.");
+    return;
+  }
+  if (!guide) ImGui::Text("Local profile: %s", g_profile.c_str());
+  const auto entries = g_achievements->ListAchievements();
+  if (entries.empty()) {
+    ImGui::TextDisabled("No achievements found in the installed title.");
+    return;
+  }
+  std::vector<bool> earned;
+  size_t earned_count = 0;
+  uint64_t gamerscore = 0;
+  for (const auto& entry : entries) {
+    earned.push_back(g_achievements->IsUnlocked(entry.id));
+    earned_count += earned.back();
+    if (earned.back()) gamerscore += entry.gamerscore;
+  }
+  if (guide) {
+    char progress[64];
+    std::snprintf(progress, sizeof(progress), "%zu / %zu", earned_count, entries.size());
+    ImGui::Text("Achievements     •     %llu G", static_cast<unsigned long long>(gamerscore));
+    ImGui::ProgressBar(float(earned_count) / float(entries.size()), ImVec2(-1, 19.0f * g_scale),
+                       progress);
+    ImGui::Spacing();
+  } else {
+    ImGui::Text("%zu / %zu unlocked", earned_count, entries.size());
+  }
+  for (bool show_earned : {true, false}) {
+    const char* heading = show_earned ? "Unlocked" : "Locked";
+    const auto flags = guide ? ImGuiTreeNodeFlags_Framed | ImGuiTreeNodeFlags_DefaultOpen : 0;
+    if (!ImGui::TreeNodeEx(heading, flags, "%s  (%zu)", heading,
+                          show_earned ? earned_count : entries.size() - earned_count))
+      continue;
+    if ((show_earned ? earned_count : entries.size() - earned_count) == 0)
+      ImGui::TextDisabled(show_earned ? "No unlocked achievements yet." : "All achievements unlocked.");
+    for (size_t i = 0; i < entries.size(); ++i) {
+      if (earned[i] != show_earned) continue;
+      const auto& entry = entries[i];
+      if (guide) ImGui::Separator();
+      ImGui::TextWrapped("%s  ·  %u G", entry.label.c_str(), entry.gamerscore);
+      const auto& description = show_earned ? entry.description : entry.unachieved_description;
+      if (!description.empty()) ImGui::TextWrapped("%s", description.c_str());
+    }
+    ImGui::TreePop();
+  }
+}
+
+void BuildGuide(bool opening) {
+  const ImVec2 display = ImGui::GetIO().DisplaySize;
+  ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f),
+                          ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+  ImGui::SetNextWindowSize(ImVec2(std::min(520.0f * g_scale, display.x * 0.94f),
+                                std::min(550.0f * g_scale, display.y * 0.90f)));
+  if (opening) ImGui::SetNextWindowFocus();
+  ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), display, IM_COL32(0, 0, 0, 110));
+  ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.95f, 0.96f, 0.95f, 0.98f));
+  ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(1, 1, 1, 0.82f));
+  ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.12f, 0.16f, 0.13f, 1));
+  ImGui::PushStyleColor(ImGuiCol_TextDisabled, ImVec4(0.30f, 0.34f, 0.30f, 1));
+  ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.86f, 0.90f, 0.85f, 1));
+  ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.87f, 0.91f, 0.85f, 1));
+  ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.79f, 0.89f, 0.73f, 1));
+  ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0.71f, 0.85f, 0.65f, 1));
+  ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.87f, 0.90f, 0.87f, 1));
+  ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.79f, 0.89f, 0.73f, 1));
+  ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.71f, 0.85f, 0.65f, 1));
+  ImGui::PushStyleColor(ImGuiCol_NavCursor, ImVec4(0.24f, 0.49f, 0.12f, 1));
+  ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.49f, 0.76f, 0.35f, 1));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 20.0f * g_scale);
+  ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 12.0f * g_scale);
+  ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f * g_scale);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f * g_scale, 16.0f * g_scale));
+  if (ImGui::Begin("##ProfileGuide", nullptr,
+                   ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                       ImGuiWindowFlags_NoSavedSettings)) {
+    if (ImGui::SmallButton("Close")) ClosePanel(Panel::kGuide);
+    ImGui::SameLine();
+    ImGui::TextUnformatted("Profile & achievements");
+    ImGui::Separator();
+    ImGui::Spacing();
+    {
+      std::lock_guard lock(g_profile_mutex);
+      if (!g_profile.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.24f, 0.49f, 0.12f, 1));
+        ImGui::TextWrapped("%s", g_profile.c_str());
+        ImGui::PopStyleColor();
+      }
+    }
+    const float footer = ImGui::GetTextLineHeightWithSpacing();
+    if (ImGui::BeginChild("Achievements", ImVec2(0, -footer), ImGuiChildFlags_Borders))
+      DrawAchievements(true);
+    ImGui::EndChild();
+    ImGui::TextDisabled("D-pad  /  A or Cross  /  B or Circle");
+  }
+  ImGui::End();
+  ImGui::PopStyleVar(4);
+  ImGui::PopStyleColor(13);
 }
 
 void Build(uint32_t fps, double frame_ms) {
@@ -281,28 +426,37 @@ void Build(uint32_t fps, double frame_ms) {
       changed = true;
     }
   };
-#if !GTAV_MENU_PHONE
   auto display_settings = [&] {
-    check("Fullscreen", "gtav_fullscreen", "Borderless fullscreen at the desktop resolution. F11 or Alt+Enter also toggle it.");
-    // The game renders at 1280x720 on the Xbox; the native renderer can draw its 3D passes at a
-    // multiple of that. Read once at start (render targets are made at that size).
-    static const double kScales[] = {0.75, 1.0, 1.5, 2.0};
-    static const char* kNames[] = {"960x540 (faster)", "1280x720 (Xbox)", "1920x1080", "2560x1440"};
+#if !GTAV_MENU_PHONE
+    check("Fullscreen", "gtav_fullscreen",
+          "Borderless fullscreen at the desktop resolution. F11 or Alt+Enter also toggle it.");
+#endif
+    // Supersampling is applied to the 3D passes on top of the game's FXAA.
+#if GTAV_MENU_PHONE
+    static constexpr const char* kLabel = "Anti-aliasing";
+    static constexpr double kScales[] = {0.75, 1.0, 1.25, 1.5};
+    static constexpr const char* kNames[] = {"960x540 (faster)", "1280x720 (Xbox)", "1600x900", "1920x1080"};
+#else
+    static constexpr const char* kLabel = "Resolution / anti-aliasing";
+    static constexpr double kScales[] = {0.75, 1.0, 1.25, 1.5, 2.0};
+    static constexpr const char* kNames[] = {"960x540 (faster)", "1280x720 (Xbox)", "1600x900", "1920x1080", "2560x1440"};
+#endif
+    static_assert(std::size(kScales) == std::size(kNames));
     static const double started = std::atof(rex::cvar::GetFlagByName("gtav_native_render_scale").c_str());
     const double now = std::atof(rex::cvar::GetFlagByName("gtav_native_render_scale").c_str());
-    int choice = 1;
-    for (int i = 0; i < 4; i++)
+    int choice = -1;
+    for (int i = 0; i < int(std::size(kScales)); i++)
       if (std::abs(now - kScales[i]) < 0.01) choice = i;
-    if (ImGui::Combo(wide("Resolution", 260.0f), &choice, kNames, 4)) {
+    if (ImGui::Combo(wide(kLabel, 260.0f), &choice, kNames, int(std::size(kNames)))) {
       rex::cvar::SetFlagByName("gtav_native_render_scale", std::to_string(kScales[choice]));
       changed = true;
     }
     if (ImGui::IsItemHovered())
-      ImGui::SetTooltip("3D rendering resolution (the HUD and menus stay at the game's own size).\n"
+      ImGui::SetTooltip("Above 1280x720, 3D rendering is supersampled on top of the game's FXAA.\n"
+                        "HUD and menu resolution stays the same.\n"
                         "Takes effect the next time the game starts.");
     if (std::abs(now - started) > 0.01) ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Restart the game to apply the new resolution.");
   };
-#endif
   auto pacing = [&] {
     check(GTAV_MENU_PHONE ? "30 fps in vehicles" : "30 fps in vehicles (Xbox handling)", "gtav_vehicle_30fps",
           "Driving and flying are tuned for the Xbox's 30 fps: above it steering and handling get too fast.\n"
@@ -425,6 +579,7 @@ void Build(uint32_t fps, double frame_ms) {
   ImGui::Columns(2, "phone", false);
   presets();
   frame_rate();
+  display_settings();
   pacing();
   ImGui::NextColumn();
   check("Touch controls", "gtav_touch_controls", "The on-screen gamepad (hidden while a controller is connected).");
@@ -486,6 +641,7 @@ void Build(uint32_t fps, double frame_ms) {
   ImGui::Separator();
   shaders();
   ImGui::Separator();
+  if (ImGui::CollapsingHeader("Local Xbox profile and achievements")) DrawAchievements(false);
   ImGui::TextUnformatted("Problems?");
   bug_report();
   ImGui::Separator();
@@ -497,19 +653,15 @@ void Build(uint32_t fps, double frame_ms) {
 #if !GTAV_MENU_PHONE
   if (g_controls_open) controls::DrawWindow(&g_controls_open, g_scale);
 #endif
-  if (!open) g_open = false;
+  if (!open) ClosePanel(Panel::kSettings);
 }
 
 }  // namespace
 
-void OnEscape() {
-  bool was_open = g_open.exchange(!g_open.load());
-  if (!was_open) {
-    std::lock_guard lock(g_input_mutex);
-    g_input.clear();
-  }
-}
-bool IsOpen() { return g_open.load(); }
+void OnEscape() { TogglePanel(Panel::kSettings); }
+void OnGuide() { TogglePanel(Panel::kGuide); }
+bool IsOpen() { return g_panel.load() != Panel::kClosed; }
+bool IsGuideOpen() { return g_panel.load() == Panel::kGuide; }
 void ToggleFullscreen() {
   SetBool("gtav_fullscreen", !GetBool("gtav_fullscreen"));
   if (!std::getenv("GTAV_IGNORE_SETTINGS")) SaveSettings();
@@ -589,6 +741,18 @@ void SetNotice(const std::string& text, double seconds) {
   g_notice_until = {};
 }
 
+void SetAchievementProfile(rex::system::AchievementManager* manager, std::string profile) {
+  std::lock_guard lock(g_profile_mutex);
+  g_achievements = manager;
+  g_profile = std::move(profile);
+}
+
+void QueueAchievementNotice(std::string title, uint32_t gamerscore) {
+  std::lock_guard lock(g_notice_mutex);
+  g_achievement_notices.push_back("Achievement unlocked: " + title +
+                                 "  (" + std::to_string(gamerscore) + " G)");
+}
+
 ImDrawData* Frame(uint32_t w, uint32_t h, uint32_t fps, double frame_ms, uint32_t pending_shaders) {
   const bool touch_overlay = touch::Visible();
   std::string notice;
@@ -600,17 +764,31 @@ ImDrawData* Frame(uint32_t w, uint32_t h, uint32_t fps, double frame_ms, uint32_
       g_notice_seconds = 0;
       REXLOG_INFO("[native] on-screen notice shown: {}", g_notice);
     }
+    if (now >= g_notice_until && !g_achievement_notices.empty()) {
+      g_notice = std::move(g_achievement_notices.front());
+      g_achievement_notices.pop_front();
+      g_notice_until = now + std::chrono::seconds(4);
+    }
     if (now < g_notice_until) notice = g_notice;
   }
-  if (!g_open && !touch_overlay && !pending_shaders && notice.empty()) return nullptr;
+  if (!IsOpen() && !touch_overlay && !pending_shaders && notice.empty()) return nullptr;
   EnsureContext(h);
   ImGuiContext* previous = ImGui::GetCurrentContext();
   ImGui::SetCurrentContext(g_context);
   ImGuiIO& io = ImGui::GetIO();
   io.DisplaySize = ImVec2(float(w), float(h));
   io.DeltaTime = 1.0f / 60.0f;
+  Panel panel;
+  bool opening;
   {
     std::lock_guard lock(g_input_mutex);
+    panel = g_panel.load();
+    opening = g_reset_input;
+    if (g_reset_input) {
+      io.ClearEventsQueue();
+      io.ClearInputKeys();
+      g_reset_input = false;
+    }
     for (const auto& in : g_input) {
       switch (in.type) {
         case Input::kMove: io.AddMousePosEvent(in.x, in.y); break;
@@ -627,7 +805,8 @@ ImDrawData* Frame(uint32_t w, uint32_t h, uint32_t fps, double frame_ms, uint32_
     io.Fonts->GetTexDataAsRGBA32(&pixels, &fw, &fh);
   }
   ImGui::NewFrame();
-  if (g_open) Build(fps, frame_ms);
+  if (panel == Panel::kSettings) Build(fps, frame_ms);
+  if (panel == Panel::kGuide) BuildGuide(opening);
   if (touch_overlay) touch::Draw(ImGui::GetForegroundDrawList(), float(w), float(h));
   if (!notice.empty()) {
     ImDrawList* dl = ImGui::GetForegroundDrawList();

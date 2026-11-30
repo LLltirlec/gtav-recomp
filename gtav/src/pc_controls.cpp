@@ -20,10 +20,14 @@
 #include <rex/input/mnk/mnk_input_driver.h>
 #include <rex/logging.h>
 #include <rex/ppc/func.h>
+#include <rex/system/function_dispatcher.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xmemory.h>
 
 #include "native/safe_read.h"
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -41,6 +45,7 @@
 #include <thread>
 #include <filesystem>
 #include <fstream>
+#include <vector>
 #include "native/paths.h"
 
 REX_EXTERN(__imp__sub_82CE9CA8);  // PLAYER_PED_ID
@@ -125,6 +130,153 @@ void Store32(uint8_t* base, uint32_t a, uint32_t v) {
   uint8_t* p = base + a;
   p[0] = uint8_t(v >> 24), p[1] = uint8_t(v >> 16), p[2] = uint8_t(v >> 8), p[3] = uint8_t(v);
 }
+
+// The packaged author release is an uncompressed Xbox 360 RSC7 scrProgram.
+// Keep its bytecode and statics verbatim. Only materialize guest-side pointers
+// and resolve its native hashes the same way TU27 does when placing a resource.
+#if defined(__APPLE__) && TARGET_OS_OSX
+void StartBundledTrainer(PPCContext& ctx, uint8_t* base) {
+  constexpr uint32_t kHeader = 16;
+  constexpr uint32_t kPage = 0x4000;
+  constexpr uint32_t kProgramManager = 0x83DDD680;
+  constexpr uint32_t kProgramVtable = 0x820C98C0;
+  constexpr uint32_t kProgramReferences = 0x83DDD51C;
+  constexpr uint32_t kFind = 0x83524B10, kRegister = 0x83524BA0;
+  // The title's launcher starts the VM thread and attaches a game script handler to it.
+  constexpr uint32_t kStartGameScript = 0x8291F128;
+  constexpr char kScriptName[] = "Script";
+  constexpr uint32_t kScriptHash = Joaat(kScriptName);
+  constexpr uint32_t kResolveNatives = 0x83525190;
+  static uint32_t program = 0;
+  static unsigned start_attempts = 0;
+  static bool finished = false;
+  static auto retry_at = std::chrono::steady_clock::time_point{};
+  const auto now = std::chrono::steady_clock::now();
+  if (finished || now < retry_at) return;
+  retry_at = now + std::chrono::seconds(1);
+
+  auto* kernel = REX_KERNEL_STATE();
+  if (!kernel || !kernel->function_dispatcher()) return;
+  auto* dispatcher = kernel->function_dispatcher();
+  auto invoke = [&](PPCFunc* function, uint32_t r3, uint32_t r4 = 0, uint32_t r5 = 0,
+                    uint32_t r6 = 0, uint32_t r7 = 0) {
+    PPCContext call = ctx;
+    call.r1.u32 = (call.r1.u32 - 512) & ~15u;
+    call.r3.u64 = r3;
+    call.r4.u64 = r4;
+    call.r5.u64 = r5;
+    call.r6.u64 = r6;
+    call.r7.u64 = r7;
+    function(call, base);
+    return call.r3.u32;
+  };
+  auto* find = dispatcher->GetFunction(kFind);
+  auto* register_program = dispatcher->GetFunction(kRegister);
+  auto* resolve_natives = dispatcher->GetFunction(kResolveNatives);
+  auto* start_game_script = dispatcher->GetFunction(kStartGameScript);
+  if (!find || !register_program || !resolve_natives || !start_game_script) {
+    finished = true;
+    REXLOG_ERROR("[trainer] TU27 script entry points are unavailable.");
+    return;
+  }
+
+  if (!program) {
+    auto path = gtav::native::ExeDir() / "mods" / "Script.xsc";
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) {
+      finished = true;
+      return;
+    }
+    auto size = file.tellg();
+    if (size != 188432) {
+      finished = true;
+      REXLOG_ERROR("[trainer] Unexpected size for the bundled Script.xsc.");
+      return;
+    }
+    std::vector<uint8_t> resource(static_cast<size_t>(size));
+    file.seekg(0);
+    if (!file.read(reinterpret_cast<char*>(resource.data()), size) ||
+        Load32(resource.data(), 0) != 0x52534337 || Load32(resource.data(), 4) != 9 ||
+        Load32(resource.data(), 12) != 0x90000000) {
+      finished = true;
+      REXLOG_ERROR("[trainer] Unsupported Script.xsc resource header.");
+      return;
+    }
+    auto* payload = resource.data() + kHeader;
+    const auto length = static_cast<uint32_t>(resource.size() - kHeader);
+    auto get = [&](uint32_t field) { return Load32(payload, field); };
+    auto pointer = [&](uint32_t value, uint32_t bytes) {
+      const uint32_t offset = value & 0x0FFFFFFF;
+      return (value >> 28) == 5 && offset <= length && bytes <= length - offset;
+    };
+    auto pages = [&](uint32_t table, uint32_t bytes) {
+      if (!bytes || bytes > length || !pointer(table, 4 * ((bytes + kPage - 1) / kPage)))
+        return false;
+      for (uint32_t offset = 0; offset < bytes; offset += kPage) {
+        if (!pointer(get((table & 0x0FFFFFFF) + 4 * (offset / kPage)),
+                     std::min(kPage, bytes - offset))) return false;
+      }
+      return true;
+    };
+    if (get(56) != kScriptHash || get(60) != 1 || get(28) != 0 ||
+        get(24) > length / 4 || get(32) > length / 4 ||
+        !pointer(get(36), get(24) * 4) || !pointer(get(44), get(32) * 4) ||
+        !pointer(get(64), sizeof(kScriptName)) ||
+        std::memcmp(payload + (get(64) & 0x0FFFFFFF), kScriptName, sizeof(kScriptName)) != 0 ||
+        !pages(get(8), get(16)) || !pages(get(68), get(72)) ||
+        invoke(find, kProgramManager, kScriptHash)) {
+      finished = true;
+      REXLOG_ERROR("[trainer] Script.xsc layout or program hash is incompatible.");
+      return;
+    }
+    auto* memory = kernel->memory();
+    const uint32_t storage = memory->SystemHeapAlloc(length, kPage);
+    if (!storage) {
+      finished = true;
+      REXLOG_ERROR("[trainer] Could not allocate guest storage for Script.xsc.");
+      return;
+    }
+    std::memcpy(base + storage, payload, length);
+    auto relocate = [&](uint32_t field) {
+      const uint32_t address = storage + (Load32(base, field) & 0x0FFFFFFF);
+      Store32(base, field, address);
+      return address;
+    };
+    Store32(base, storage, kProgramVtable);
+    Store32(base, storage + 4, 0);  // This resource is owned by the host allocation.
+    for (uint32_t field : {36u, 44u, 64u}) relocate(storage + field);
+    for (auto [field, bytes] : {std::pair{8u, get(16)}, {68u, get(72)}}) {
+      const uint32_t table = relocate(storage + field);
+      for (uint32_t offset = 0; offset < bytes; offset += kPage)
+        relocate(table + 4 * (offset / kPage));
+    }
+    if (!invoke(resolve_natives, storage)) {
+      memory->SystemHeapFree(storage);
+      finished = true;
+      REXLOG_ERROR("[trainer] One or more trainer natives are unavailable in this title.");
+      return;
+    }
+    invoke(register_program, kProgramManager, storage);
+    Store32(base, kProgramReferences, Load32(base, kProgramReferences) + 1);
+    program = storage;  // Keep the program's initial reference for the life of the title.
+    REXLOG_INFO("[trainer] Registered Script.xsc in the TU27 script program manager.");
+  }
+
+  const uint32_t name = Load32(base, program + 64);
+  for (uint32_t stack : {2024u, 4592u, 4600u, 5000u, 6304u, 8032u, 9300u, 15000u, 21000u}) {
+    const uint32_t thread = invoke(start_game_script, kScriptHash, 0, 0, stack, name);
+    if (thread) {
+      finished = true;
+      REXLOG_INFO("[trainer] Script.xsc started as guest thread {}.", thread);
+      return;
+    }
+  }
+  if (++start_attempts >= 30) {
+    finished = true;
+    REXLOG_ERROR("[trainer] No guest script stack became available.");
+  }
+}
+#endif
 
 // Calls a script command handler as the script VM does: r3 = {result*, argc, args*}, 4-byte
 // arguments. Scratch space below the stack pointer, with the stack pointer moved past it.
@@ -291,6 +443,9 @@ REX_HOOK_RAW(sub_82CE9CA8) {
     REXLOG_INFO("[controls] PC keyboard/mouse layout active (player ped {:08X})", ped);
   }
   if (ped) {
+#if defined(__APPLE__) && TARGET_OS_OSX
+    StartBundledTrainer(ctx, base);
+#endif
     const InputContext context = Classify(ctx, base, ped);
     if (context != g_context) {
       g_context = context;

@@ -1,0 +1,75 @@
+name: Build macOS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      JOBS: "3"
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out and patch dependencies
+        shell: bash
+        run: |
+          checkout_dependency() {
+            local repo=$1 commit=$2 path=$3
+            git clone --filter=blob:none --no-checkout "https://github.com/${repo}.git" "$path"
+            git -C "$path" checkout --detach "$commit"
+            git -C "$path" submodule update --init --recursive --depth 1 --jobs "$JOBS"
+          }
+
+          mkdir -p thirdparty
+          checkout_dependency rexglue/rexglue-sdk f5337cd rexglue-sdk
+          checkout_dependency renderbag/plume 0ce184b thirdparty/plume
+          checkout_dependency hedge-dev/XenosRecomp 990d03b thirdparty/XenosRecomp
+
+          git -C rexglue-sdk apply "$GITHUB_WORKSPACE/rexglue-sdk-gtav-linux.patch"
+          git -C rexglue-sdk/thirdparty/sdl3 apply "$GITHUB_WORKSPACE/sdl3-gtav.patch"
+          git -C rexglue-sdk/thirdparty/FFmpeg apply "$GITHUB_WORKSPACE/ffmpeg-gtav.patch"
+          git -C thirdparty/plume apply "$GITHUB_WORKSPACE/plume-gtav.patch"
+          git -C thirdparty/XenosRecomp apply "$GITHUB_WORKSPACE/xenosrecomp-gtav.patch"
+
+      - name: Prepare LLVM and license files
+        shell: bash
+        run: |
+          llvm_tag=llvmorg-19.1.7
+          archive=LLVM-19.1.7-macOS-ARM64.tar.xz
+          mkdir -p "$RUNNER_TEMP/llvm" "$RUNNER_TEMP/licenses"
+          cd "$RUNNER_TEMP"
+          curl --fail --location --retry 3 --output "$archive" \
+            "https://github.com/llvm/llvm-project/releases/download/$llvm_tag/$archive"
+          echo "d93bf12952d89fe4ec7501c40475718b722407da6a8d651f05c995863468e570  $archive" | shasum -a 256 -c
+          tar -xf "$archive" -C llvm --strip-components 1 \
+            '*/bin/clang-19' '*/bin/lld' '*/lib/clang/19/include'
+          rm "$archive"
+          curl --fail --location --retry 3 --output licenses/LLVM.txt \
+            "https://raw.githubusercontent.com/llvm/llvm-project/$llvm_tag/llvm/LICENSE.TXT"
+          curl --fail --location --retry 3 --output licenses/DirectXShaderCompiler.txt \
+            https://raw.githubusercontent.com/microsoft/DirectXShaderCompiler/v1.8.2505.1/LICENSE.TXT
+
+      - name: Build and package GTAV.app
+        shell: bash
+        run: |
+          tools/release/build_release_macos.sh \
+            "$RUNNER_TEMP/gtav-recomp-macos-arm64" \
+            "$RUNNER_TEMP/llvm" "$RUNNER_TEMP/licenses" --zip
+
+      - name: Upload macOS package
+        uses: actions/upload-artifact@v4
+        with:
+          name: gtav-recomp-macos-arm64
+          path: ${{ runner.temp }}/gtav-recomp-macos-arm64.zip
+          if-no-files-found: error
+          compression-level: 0
