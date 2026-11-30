@@ -13,6 +13,7 @@ REX_EXTERN(__imp__sub_82F5BDC8);
 REX_EXTERN(__imp__sub_822BD260);
 REX_EXTERN(__imp__sub_831240E0);
 REX_EXTERN(__imp__sub_8312FDA8);
+REX_EXTERN(__imp__sub_82EE8C78);
 
 namespace {
 
@@ -30,6 +31,9 @@ constexpr uint32_t kOpenCallback = 0x83E56018;
 constexpr uint32_t kActiveStreams = 0x83E5601C;
 constexpr uint32_t kResourceKeys = 0x83CB4654;
 constexpr uint32_t kTVChannel = 0x83BED500;
+constexpr uint32_t kTVFrontend = 0x83BED4C7;
+constexpr uint32_t kTVEntity = 0x83BF5D5C;
+constexpr uint32_t kTVOff = 0xFFFFFFFF;
 
 std::atomic_flag busy = ATOMIC_FLAG_INIT;
 struct Guard {
@@ -48,6 +52,13 @@ struct Logo {
 };
 Logo logo;
 bool attempted = false;
+struct TVPause {
+  bool active = false;
+  Clock::time_point candidate_since{};
+  Clock::time_point paused_at{};
+  bool tried = false;
+};
+TVPause tv;
 
 uint32_t Read32(const uint8_t* base, uint32_t addr) {
   const auto* p = base + addr;
@@ -114,36 +125,68 @@ void TryHandover(PPCContext& ctx, uint8_t* base) {
   }
 }
 
-void RecoverLogo(PPCContext& ctx, uint8_t* base) {
-  if (!logo.object || logo.cleanup_requested) return;
+bool AbandonedLogo(const uint8_t* base) {
+  if (!logo.object || logo.cleanup_requested) return false;
   if (Read32(base, kMovieObject) != logo.object ||
       Read32(base, kMovieResource) != logo.resource) {
     logo = {};
-    return;
+    return false;
   }
   const uint32_t type = Read32(base, kMovieType);
   if (!DirectBackend(base) || base[kHandoverRequest] || Read32(base, kMovieState) ||
-      (type != 1 && type != 3) || Read32(base, kActiveStreams) != 1 ||
-      Read32(base, kTVChannel) != 0xFFFFFFFF || base[logo.object + 0x83] != 1 ||
+      (type != 1 && type != 3) || base[logo.object + 0x83] != 1 ||
       base[logo.object + 0x86] != 0) {
     logo.idle_since = {};
-    return;
+    return false;
   }
   const uint32_t handle = Read32(base, logo.object);
   if (!Heap(handle) || (logo.handle && handle != logo.handle)) {
     logo = {};
-    return;
+    return false;
   }
   logo.handle = handle;
+  const uint8_t playing = base[logo.object + 0x85];
+  if (playing > 1) {
+    logo.idle_since = {};
+    return false;
+  }
+  if (logo.idle_since == Clock::time_point{}) logo.idle_since = Clock::now();
+  return true;
+}
+
+void SuspendTV(uint8_t* base) {
+  if (tv.tried) return;
+  const uint32_t channel = Read32(base, kTVChannel);
+  const uint32_t streams = Read32(base, kActiveStreams);
+  const bool abandoned = AbandonedLogo(base);
+  const bool pending = DirectBackend(base) && base[kHandoverRequest] == 1 &&
+      !Read32(base, kMovieState) && !Read32(base, kMovieObject) && !Read32(base, kMovieResource);
+  if ((!abandoned && !pending) || channel > 2 || base[kTVFrontend] ||
+      !Read32(base, kTVEntity) || streams > 3) {
+    tv.candidate_since = {};
+    return;
+  }
   const auto now = Clock::now();
-  if (logo.idle_since == Clock::time_point{}) logo.idle_since = now;
+  if (tv.candidate_since == Clock::time_point{}) tv.candidate_since = now;
+  if (now - tv.candidate_since < std::chrono::seconds(8)) return;
+  tv.tried = true;
+  tv.active = true;
+  tv.paused_at = Clock::now();
+  REXLOG_INFO("[bink audio v6] suspended TV channel {} for native handover", channel);
+}
+
+void RecoverLogo(PPCContext& ctx, uint8_t* base) {
+  if (!AbandonedLogo(base) || Read32(base, kActiveStreams) != 1 ||
+      Read32(base, kTVChannel) != kTVOff) return;
+  const uint32_t type = Read32(base, kMovieType);
+  const auto now = Clock::now();
   if (now - logo.idle_since < std::chrono::seconds(8)) return;
   const uint8_t playing = base[logo.object + 0x85];
   if (playing == 1 && !logo.stop_requested) {
     logo.stop_requested = true;
     CallOriginal(__imp__sub_831240E0, ctx, base, logo.object, 0);
     logo.stop_requested_at = Clock::now();
-    REXLOG_INFO("[bink audio v4] native startup movie stop returned (type {})", type);
+    REXLOG_INFO("[bink audio v6] native startup movie stop returned (type {})", type);
   } else if (playing == 0) {
     if (logo.stop_requested && now - logo.stop_requested_at < std::chrono::milliseconds(500)) return;
     logo.cleanup_requested = true;
@@ -153,22 +196,53 @@ void RecoverLogo(PPCContext& ctx, uint8_t* base) {
       if (Read32(base, kMovieType) == 3) {
         Write32(base, kMovieType, type);
       } else {
-        REXLOG_WARN("[bink audio v4] movie type changed during native cleanup; not restoring stale value");
+        REXLOG_WARN("[bink audio v6] movie type changed during native cleanup; not restoring stale value");
       }
     }
-    REXLOG_INFO("[bink audio v4] native startup movie cleanup returned: state={} object={:#x} resource={:#x} request={} streams={}",
+    REXLOG_INFO("[bink audio v6] native startup movie cleanup returned: state={} object={:#x} resource={:#x} request={} streams={}",
                 Read32(base, kMovieState), Read32(base, kMovieObject), Read32(base, kMovieResource),
                 unsigned(base[kHandoverRequest]), Read32(base, kActiveStreams));
   }
 }
 
-void UpdateAudio(PPCContext& ctx, uint8_t* base, bool recover) {
-  if (!REXCVAR_GET(gtav_bink_audio_fix) || !ValidStack(ctx)) return;
+void UpdateAudio(PPCContext& ctx, uint8_t* base) {
+  if (!ValidStack(ctx) || !REXCVAR_GET(gtav_bink_audio_fix)) return;
   Guard guard;
-  if (!guard.held || attempted) return;
-  TryHandover(ctx, base);
-  if (attempted) return;
-  if (recover) RecoverLogo(ctx, base);
+  if (guard.held) TryHandover(ctx, base);
+}
+
+void UpdateTV(PPCContext& ctx, uint8_t* base) {
+  if (!ValidStack(ctx)) {
+    __imp__sub_82F5BDC8(ctx, base);
+    return;
+  }
+  Guard guard;
+  if (!guard.held) {
+    __imp__sub_82F5BDC8(ctx, base);
+    return;
+  }
+  const bool enabled = REXCVAR_GET(gtav_bink_audio_fix);
+  if (enabled && !attempted) TryHandover(ctx, base);
+  if (tv.active && (!enabled || attempted || base[kSpatialRouting] == 1 ||
+                    Clock::now() - tv.paused_at >= std::chrono::seconds(20))) {
+    tv.active = false;
+    const uint32_t channel = Read32(base, kTVChannel);
+    if (channel <= 2 && !base[kTVFrontend] && Read32(base, kTVEntity))
+      CallOriginal(__imp__sub_82EE8C78, ctx, base, channel, 0);
+    REXLOG_INFO("[bink audio v6] released TV suspension (spatial={})", unsigned(base[kSpatialRouting]));
+  }
+  if (enabled && !attempted && !base[kSpatialRouting]) SuspendTV(base);
+  const uint32_t channel = Read32(base, kTVChannel);
+  if (tv.active && channel != kTVOff &&
+      (channel > 2 || base[kTVFrontend] || !Read32(base, kTVEntity))) {
+    tv.active = false;
+    REXLOG_WARN("[bink audio v6] TV suspension cancelled: channel or attachment changed");
+  }
+  const bool mask = tv.active && channel != kTVOff;
+  if (mask) CallOriginal(__imp__sub_82EE8C78, ctx, base, kTVOff, 0);
+  if (enabled && !attempted) RecoverLogo(ctx, base);
+  __imp__sub_82F5BDC8(ctx, base);
+  if (mask && Read32(base, kTVChannel) == kTVOff) Write32(base, kTVChannel, channel);
 }
 
 }
@@ -189,7 +263,7 @@ REX_HOOK_RAW(sub_822BD260) {
       logo.resource = resource;
       const uint32_t handle = Read32(base, object);
       if (Heap(handle)) logo.handle = handle;
-      REXLOG_INFO("[bink audio v4] captured startup movie object={:#x}", object);
+      REXLOG_INFO("[bink audio v6] captured startup movie object={:#x}", object);
     }
   } else if (opening || !Read32(base, kMovieObject)) {
     logo = {};
@@ -198,10 +272,9 @@ REX_HOOK_RAW(sub_822BD260) {
 
 REX_HOOK_RAW(sub_822A25D8) {
   __imp__sub_822A25D8(ctx, base);
-  UpdateAudio(ctx, base, false);
+  UpdateAudio(ctx, base);
 }
 
 REX_HOOK_RAW(sub_82F5BDC8) {
-  UpdateAudio(ctx, base, true);
-  __imp__sub_82F5BDC8(ctx, base);
+  UpdateTV(ctx, base);
 }
