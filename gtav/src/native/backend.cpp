@@ -18,6 +18,7 @@
 
 #include <rex/cvar.h>
 #include <rex/graphics/pipeline/texture/util.h>
+#include <rex/graphics/xenos.h>
 #include <rex/kernel.h>
 #include <rex/logging.h>
 #include <rex/system.h>
@@ -74,7 +75,7 @@ REXCVAR_DECLARE(bool, gtav_native_flicker_catch);
 REXCVAR_DEFINE_BOOL(gtav_native_strict_dxt1_resolve, true, "GTAV",
                     "Reject incompatible resolved textures for DXT1 fetches");
 REXCVAR_DEFINE_BOOL(gtav_native_bc1_resolve, true, "GTAV",
-                    "Experimental raw RGBA16 resolve to BC1 block reinterpretation (desktop Linux)");
+                    "Reinterpret packed RGBA16 resolves as BC1 blocks on desktop Vulkan");
 
 REXCVAR_DEFINE_INT32(gtav_native_dump_rt, 0x2D0, "GTAV",
                      "Frame dumps: EDRAM base of the color target snapshotted after every draw (0x2D0 = scene HDR)");
@@ -124,16 +125,24 @@ REXCVAR_DEFINE_INT32(gtav_native_hash_threads, GTAV_HASH_THREADS_DEFAULT, "GTAV"
                      "when there is no write watch (0: hash on the render thread)");
 REXCVAR_DEFINE_INT32(gtav_native_dump_rt_count, 150, "GTAV",
                      "Frame dumps: number of per-draw snapshots of --gtav_native_dump_rt (~2.7 MB each at 720p)");
-// The iPhone compiles pipelines several times slower (MoltenVK + Metal on an A15): wait longer before
-// a draw is skipped, so a new effect costs a hitch instead of a frame with holes in it.
-#if 0  // tried on the iPhone: 120 ms let the renderer fall behind (2 GB of fence copies per 300 frames)
-#define GTAV_PIPELINE_WAIT_DEFAULT 120.0
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+// New effects on iPhone can take longer to compile than any one frame can wait.
+#define GTAV_PIPELINE_WAIT_DEFAULT 8.0
 #else
 #define GTAV_PIPELINE_WAIT_DEFAULT 40.0
 #endif
 REXCVAR_DEFINE_DOUBLE(gtav_native_pipeline_wait_ms, GTAV_PIPELINE_WAIT_DEFAULT, "GTAV",
                       "Background pipeline compiles: a frame waits up to this long in total for its draws' "
                       "pipelines before skipping them (0: never wait)");
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#define GTAV_WARM_GATE_MS_DEFAULT 5000
+#elif defined(__APPLE__)
+#define GTAV_WARM_GATE_MS_DEFAULT 2000
+#else
+#define GTAV_WARM_GATE_MS_DEFAULT 0
+#endif
+REXCVAR_DEFINE_INT32(gtav_native_warm_gate_ms, GTAV_WARM_GATE_MS_DEFAULT, "GTAV",
+                     "Milliseconds to wait at startup for cached graphics pipelines (0: run warm-up in the background)");
 // Live experiments for the clear-sky slabs (settable while running through logs/menu_set).
 REXCVAR_DEFINE_BOOL(gtav_native_colorless, true, "GTAV",
                     "Depth-only draws keep the bound pass's colour attachments with writes off (fewer passes)");
@@ -239,8 +248,8 @@ REXCVAR_DEFINE_BOOL(gtav_native_resolve_discard, true, "GTAV",
                     "Native renderer: resolve copies over a whole destination do not load its old contents");
 REXCVAR_DEFINE_BOOL(gtav_native_defer_clears, true, "GTAV",
                     "Native renderer: apply resolve clears in the target's next render pass instead of a pass of their own");
-REXCVAR_DEFINE_BOOL(gtav_native_fetch_resolves, true, "GTAV",
-                    "Native renderer: in-pass colour resolves when available (macOS; GTAV_NATIVE_FETCH_RESOLVE=0 at start: off)");
+REXCVAR_DEFINE_BOOL(gtav_native_fetch_resolves, false, "GTAV",
+                    "Experimental in-pass colour resolves when available (requires input attachments)");
 REXCVAR_DEFINE_INT32(gtav_native_fetch_debug, 0, "GTAV",
                      "Diagnostic: in-pass resolves store 1 magenta, 2 source + red, 3 source with alpha 1, 4 a green clear");
 REXCVAR_DEFINE_INT32(gtav_native_max_anisotropy, 16, "GTAV",
@@ -673,10 +682,13 @@ class SpirvPreload {
     std::call_once(started_, [&] {
       std::thread([this, dir, device] {
         auto start = std::chrono::steady_clock::now();
+        const bool current_cache_only = REXCVAR_GET(gtav_native_compile);
         size_t count = 0, bytes = 0;
         std::error_code ec;
         for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
           if (!entry.is_regular_file(ec)) continue;
+          const std::string name = entry.path().filename().string();
+          if (current_cache_only && !entry.path().stem().string().ends_with(kSpirvCacheSuffix)) continue;
           std::vector<uint8_t> data;
           if (FILE* f = std::fopen(entry.path().string().c_str(), "rb")) {
             std::fseek(f, 0, SEEK_END);
@@ -691,8 +703,8 @@ class SpirvPreload {
           bytes += data.size();
           count++;
           std::lock_guard lock(mutex_);
-          names_.insert(entry.path().filename().string());
-          files_[entry.path().filename().string()] = std::move(data);
+          names_.insert(name);
+          files_[name] = std::move(data);
         }
         done_ = true;
         REXLOG_INFO("[native] preloaded {} shader files ({:.1f} MB) in {:.1f} s", count, bytes / 1048576.0,
@@ -1173,6 +1185,13 @@ class PipelineWarmer {
 
   bool Active() const { return remaining_.load(std::memory_order_acquire) != 0; }
 
+  void WaitForStartup(int32_t max_ms) {
+    if (max_ms <= 0) return;
+    std::unique_lock lock(mutex_);
+    if (!cv_.wait_for(lock, std::chrono::milliseconds(max_ms), [&] { return workers_ == 0; }))
+      REXLOG_INFO("[native] pipeline warm-up: continuing in background after {} ms", max_ms);
+  }
+
   // The warmed pipeline for `key` if its description equals `bytes`. *busy: it is compiling right
   // now and did not finish within `budget_ms` (the caller skips the draw this frame, as for its own
   // background compiles). A record still queued is dropped: the caller compiles it itself.
@@ -1218,20 +1237,23 @@ class PipelineWarmer {
 
   const RenderShader* LoadShader(uint64_t hash, bool pixel) {
     if (!hash) return nullptr;
-    std::string name = fmt::format("{}_{:016X}.spv", pixel ? "ps" : "vs", hash);
+    const std::string name = fmt::format("{}_{:016X}", pixel ? "ps" : "vs", hash);
     {
       std::lock_guard lock(shader_mutex_);
       if (auto it = shaders_.find(name); it != shaders_.end()) return it->second.get();
     }
     std::unique_ptr<RenderShader> shader;
-    if (FILE* f = std::fopen((spirv_dir_ + "/" + name).c_str(), "rb")) {
-      std::fseek(f, 0, SEEK_END);
-      std::vector<uint8_t> data(size_t(std::max(0L, std::ftell(f))));
-      std::fseek(f, 0, SEEK_SET);
-      if (!data.empty() && std::fread(data.data(), 1, data.size(), f) == data.size())
-        shader = device_->createShader(data.data(), data.size(), "main", RenderShaderFormat::SPIRV);
-      std::fclose(f);
-    }
+    FindSpirvCacheStem(name, !REXCVAR_GET(gtav_native_compile), [&](const std::string& stem) {
+      if (FILE* f = std::fopen((spirv_dir_ + "/" + stem + ".spv").c_str(), "rb")) {
+        std::fseek(f, 0, SEEK_END);
+        std::vector<uint8_t> data(size_t(std::max(0L, std::ftell(f))));
+        std::fseek(f, 0, SEEK_SET);
+        if (!data.empty() && std::fread(data.data(), 1, data.size(), f) == data.size())
+          shader = device_->createShader(data.data(), data.size(), "main", RenderShaderFormat::SPIRV);
+        std::fclose(f);
+      }
+      return shader != nullptr;
+    });
     std::lock_guard lock(shader_mutex_);
     auto& slot = shaders_[name];
     if (!slot) slot = std::move(shader);
@@ -1286,7 +1308,12 @@ class PipelineWarmer {
       }
       cv_.notify_all();
     }
-    if (--workers_ == 0) {
+    {
+      std::lock_guard lock(mutex_);
+      if (--workers_ != 0) return;
+    }
+    cv_.notify_all();
+    {
       std::lock_guard lock(shader_mutex_);
       shaders_.clear();  // pipelines keep what they need of their modules
       REXLOG_INFO("[native] pipeline warm-up done: {} of {} compiled in {:.1f} s", compiled_, total_,
@@ -1842,7 +1869,7 @@ struct Backend::Impl {
   std::atomic<bool> dump_request{false};
   int32_t dump_frames_left = 0;  // further consecutive frames to dump (--gtav_native_dump_frames)
 
-  // Raw texels of dumped resolves in their host format (the PPMs are clamped 8-bit views):
+  // Raw texels of dumped resolves at their host size and format (the PPMs are scaled 8-bit views):
   // <slot>_<address>_f<format>_<w>x<h>_r<row texels>.raw, for numeric comparisons with the emulator.
   static constexpr uint64_t kRawDumpSize = 256ull << 20;
   std::unique_ptr<RenderBuffer> dump_raw_readback;
@@ -1923,19 +1950,21 @@ struct Backend::Impl {
     uint32_t slot = uint32_t(dump_infos.size());
     DumpTexture(list, t.descriptor, uint32_t(t.format), t.width, t.height, address, flags, words);
     uint32_t bpt = BytesPerTexel(t.format);
-    if (!bpt || !t.texture || t.width > 2048 || t.height > kMaxTargetRows) return;
-    uint32_t row = (t.width + 63) & ~63u;
-    uint64_t size = uint64_t(row) * t.height * bpt;
+    if (slot == dump_infos.size() || !bpt || !t.texture || t.width > 2048 || t.height > kMaxTargetRows) return;
+    // Vulkan copies the full source subresource. Its extent can be larger than the guest size.
+    const uint32_t width = Sz(t.width, t.scale), height = Sz(t.height, t.scale);
+    const uint32_t row = (width + 63) & ~63u;
+    const uint64_t size = uint64_t(row) * height * bpt;
     uint64_t offset = (dump_raw_used + 255) & ~255ull;
     if (offset + size > kRawDumpSize) return;
     if (!dump_raw_readback) dump_raw_readback = device->createBuffer(RenderBufferDesc::ReadbackBuffer(kRawDumpSize));
     dump_raw_used = offset + size;
     Transition(list, t.texture.get(), RenderTextureLayout::COPY_SOURCE);
-    list->copyTextureRegion(RenderTextureCopyLocation::PlacedFootprint(dump_raw_readback.get(), t.format, t.width,
-                                                                       t.height, 1, row, offset),
+    list->copyTextureRegion(RenderTextureCopyLocation::PlacedFootprint(dump_raw_readback.get(), t.format, width,
+                                                                       height, 1, row, offset),
                             RenderTextureCopyLocation::Subresource(t.texture.get()));
     Transition(list, t.texture.get(), RenderTextureLayout::SHADER_READ);
-    dump_raw.push_back({slot, uint32_t(t.format), t.width, t.height, row, offset, size});
+    dump_raw.push_back({slot, uint32_t(t.format), width, height, row, offset, size});
   }
 
   // Snapshot of a bound render target (flags 0xF00000 + index), for checking a pass before resolves.
@@ -2298,12 +2327,8 @@ struct Backend::Impl {
   }
   RenderTarget* bound_depth = nullptr;
 
-  // Guest textures stay cached after the game streams them out, so a long drive filled the
-  // 32768-entry descriptor heap (and VRAM). At frame start, when under 10% of the heap is left,
-  // the least recently bound textures (unused for 10 s or more) are released down to 20% free;
-  // their descriptors and textures go through the per-frame deferred frees (in use by frames
-  // still on the GPU). The slot memo and fetch cache are reset per frame, so nothing still
-  // holds an evicted descriptor.
+  // Guest textures stay cached after the game streams them out. Reclaim idle textures before
+  // the descriptor heap fills, and retire them in batches after the owning frame's fence.
   uint32_t textures_evicted = 0;
   // Texture memory budget (--gtav_native_texture_budget_mb): the descriptor-based eviction below only
   // runs when the heap is nearly full, and the open world reached ~23,000 cached textures (several
@@ -2377,8 +2402,7 @@ struct Backend::Impl {
       CachedTexture& t = it->second;
       if (t.descriptor >= kFirstTextureDescriptor) pending_free_descriptors.push_back(t.descriptor);
       if (t.texture) freed_bytes += t.bytes;
-      if (t.view) dead_views.push_back(std::move(t.view));
-      if (t.texture) dead_textures.push_back(std::move(t.texture));
+      RetireCachedTexture(t);
       textures.erase(it);
       released++;
     }
@@ -2388,34 +2412,52 @@ struct Backend::Impl {
                   freed_bytes / 1048576.0, textures.size(), (total - freed_bytes) / 1048576.0);
   }
   uint32_t budget_logs = 0, buffer_budget_logs = 0, low_memory_logs = 0;
+  uint32_t descriptor_eviction_batches = 0;
+
+  void RetireCachedTexture(CachedTexture& texture) {
+    if (texture.view) dead_views.push_back(std::move(texture.view));
+    if (texture.texture) {
+      layouts.erase(texture.texture.get());
+      dead_textures.push_back(std::move(texture.texture));
+    }
+  }
 
   void EvictTextures() {
     EvictTexturesOverBudget();
-    auto available = [&] { return kTextureDescriptors - next_descriptor + uint32_t(free_descriptors.size()); };
-    if (available() >= kTextureDescriptors / 10) return;
+    constexpr uint32_t kReclaimThreshold = kTextureDescriptors / 4;
+    constexpr uint32_t kUrgentThreshold = kTextureDescriptors / 10;
+    constexpr uint32_t kEmergencyThreshold = 1024;
+    constexpr uint32_t kBatch = 128;
+    constexpr uint32_t kEmergencyBatch = 512;
+    const uint32_t available = kTextureDescriptors - next_descriptor + uint32_t(free_descriptors.size());
+    if (available >= kReclaimThreshold || (available >= kUrgentThreshold && frame % 8)) return;
+
+    uint32_t pending = uint32_t(pending_free_descriptors.size());
+    for (const auto& p : parked) pending += uint32_t(p.pending_free_descriptors.size());
+    if (available + pending >= kReclaimThreshold) return;
+
     constexpr uint64_t kMinIdleFrames = 600;
     std::vector<std::pair<uint64_t, uint64_t>> idle;  // used_frame, key
     for (const auto& [key, t] : textures)
-      if (frame - t.used_frame >= kMinIdleFrames && (t.texture || t.failed)) idle.emplace_back(t.used_frame, key);
-    std::sort(idle.begin(), idle.end());
-    uint32_t want = kTextureDescriptors / 5, freed = 0, released = 0;
-    for (const auto& [used, key] : idle) {
-      if (available() + freed >= want) break;
+      if (t.descriptor >= kFirstTextureDescriptor && frame - t.used_frame >= kMinIdleFrames)
+        idle.emplace_back(t.used_frame, key);
+    const uint32_t batch = available < kEmergencyThreshold ? kEmergencyBatch : kBatch;
+    const size_t count = std::min({idle.size(), size_t(batch), size_t(kReclaimThreshold - available - pending)});
+    if (!count) return;
+    std::partial_sort(idle.begin(), idle.begin() + count, idle.end());
+    for (size_t i = 0; i < count; ++i) {
+      const uint64_t key = idle[i].second;
       auto it = textures.find(key);
       CachedTexture& t = it->second;
-      if (t.descriptor >= kFirstTextureDescriptor) {
-        pending_free_descriptors.push_back(t.descriptor);
-        freed++;
-      }
-      if (t.view) dead_views.push_back(std::move(t.view));
-      if (t.texture) dead_textures.push_back(std::move(t.texture));
+      pending_free_descriptors.push_back(t.descriptor);
+      RetireCachedTexture(t);
       textures.erase(it);
-      released++;
     }
-    textures_evicted += released;
-    REXLOG_INFO("[native] texture cache: {} free descriptors left, released {} textures idle for {}+ frames "
-                "({} descriptors back after this frame; {} released so far, {} cached)",
-                available(), released, kMinIdleFrames, freed, textures_evicted, textures.size());
+    textures_evicted += uint32_t(count);
+    if (++descriptor_eviction_batches <= 20 || descriptor_eviction_batches % 100 == 0)
+      REXLOG_INFO("[native] texture cache: {} free descriptors left, queued {} idle textures for retirement "
+                  "({} descriptors already pending; {} released so far, {} cached)",
+                  available, count, pending, textures_evicted, textures.size());
   }
 
   uint32_t AllocDescriptor() {
@@ -2697,6 +2739,7 @@ struct Backend::Impl {
       std::string dir = REXCVAR_GET(gtav_native_spirv_dir);
       pipeline_warmer.Start(device, layout.get(), rect_gs ? rectlist_gs.get() : nullptr,
                             ExeDir() / "shader_cache" / "pipelines.bin", dir.empty() ? DefaultSpirvDir() : dir);
+      pipeline_warmer.WaitForStartup(REXCVAR_GET(gtav_native_warm_gate_ms));
     }
     return blit_vs && blit_ps && rectlist_gs && depth_copy_pipeline;
   }
@@ -2745,7 +2788,10 @@ struct Backend::Impl {
       std::string dir = REXCVAR_GET(gtav_native_spirv_dir);
       if (dir.empty()) dir = DefaultSpirvDir();
       std::error_code ec;
-      present = std::filesystem::exists(dir + "/ps_D258EBE32001470C_tiles2.spv", ec);
+      present = FindSpirvCacheStem("ps_D258EBE32001470C_tiles2", !REXCVAR_GET(gtav_native_compile),
+                                  [&](const std::string& stem) {
+        return std::filesystem::exists(dir + "/" + stem + ".spv", ec);
+      });
     }
     return present;
   }
@@ -2772,40 +2818,47 @@ struct Backend::Impl {
     g_spirv_preload.Start(dir, device);
     // The tile override is <hash>_tiles2.spv, a variant the shader compiler makes from the game's own
     // shader (shader_compiler.cpp kVariants).
-    std::string name = fmt::format("{}_{:016X}{}.spv", pixel ? "ps" : "vs", hash, tile_override ? "_tiles2" : "");
-    std::string path = fmt::format("{}/{}", dir, name);
-    std::unique_ptr<RenderShader> shader;
-    std::vector<uint8_t> data;
-    std::unique_ptr<RenderShader> ready;
-    if (int got = g_spirv_preload.TakeShader(name, &ready, &data); got == 1) {
-      shader = std::move(ready);
-    } else if (got == 2) {
-      shader = device->createShader(data.data(), data.size(), "main", RenderShaderFormat::SPIRV);
-    } else if (g_spirv_preload.KnownMissing(name)) {
-    } else if (FILE* f = std::fopen(path.c_str(), "rb")) {
-      std::fseek(f, 0, SEEK_END);
-      data.resize(size_t(std::ftell(f)));
-      std::fseek(f, 0, SEEK_SET);
-      if (std::fread(data.data(), 1, data.size(), f) == data.size())
-        shader = device->createShader(data.data(), data.size(), "main", RenderShaderFormat::SPIRV);
-      std::fclose(f);
-    }
-    // Still being compiled (first launch): wait for it rather than skip the draw. The game draws some
-    // things only once (lighting went black for the whole session, issues #4/#10).
-    if (!shader && WaitForShader(fmt::format("{}_{:016X}", pixel ? "ps" : "vs", hash), kShaderWaitMs)) {
-      if (FILE* f = std::fopen(path.c_str(), "rb")) {
+    const std::string base = fmt::format("{}_{:016X}", pixel ? "ps" : "vs", hash);
+    const std::string variant = tile_override ? base + "_tiles2" : base;
+    auto read_shader = [&](const std::string& filename) {
+      std::unique_ptr<RenderShader> result;
+      if (FILE* f = std::fopen(fmt::format("{}/{}", dir, filename).c_str(), "rb")) {
         std::fseek(f, 0, SEEK_END);
-        data.resize(size_t(std::ftell(f)));
+        std::vector<uint8_t> bytes(size_t(std::max(0L, std::ftell(f))));
         std::fseek(f, 0, SEEK_SET);
-        if (std::fread(data.data(), 1, data.size(), f) == data.size())
-          shader = device->createShader(data.data(), data.size(), "main", RenderShaderFormat::SPIRV);
+        if (!bytes.empty() && std::fread(bytes.data(), 1, bytes.size(), f) == bytes.size())
+          result = device->createShader(bytes.data(), bytes.size(), "main", RenderShaderFormat::SPIRV);
         std::fclose(f);
       }
+      return result;
+    };
+    std::unique_ptr<RenderShader> shader;
+    std::string loaded_stem;
+    FindSpirvCacheStem(variant, !REXCVAR_GET(gtav_native_compile), [&](const std::string& stem) {
+      const std::string name = stem + ".spv";
+      std::vector<uint8_t> data;
+      std::unique_ptr<RenderShader> ready;
+      if (int got = g_spirv_preload.TakeShader(name, &ready, &data); got == 1) {
+        shader = std::move(ready);
+      } else if (got == 2) {
+        shader = device->createShader(data.data(), data.size(), "main", RenderShaderFormat::SPIRV);
+      } else if (!g_spirv_preload.KnownMissing(name)) {
+        shader = read_shader(name);
+      }
+      if (shader) loaded_stem = stem;
+      return shader != nullptr;
+    });
+    // Still being compiled (first launch): wait for it rather than skip the draw. The game draws some
+    // things only once (lighting went black for the whole session, issues #4/#10).
+    if (!shader && WaitForShader(base, kShaderWaitMs)) {
+      if (pixel && !tile_override && TileOverride(hash)) return Shader(hash, pixel);
+      loaded_stem = SpirvCacheStem(variant);
+      shader = read_shader(loaded_stem + ".spv");
     }
     // vs_<hash>.indirect (written by the shader census): the shader fetches vertices by a computed
     // index and needs the raw streams (Draw fills its vfetchIndirect records).
     if (!pixel && shader) {
-      std::string marker = fmt::format("vs_{:016X}.indirect", hash);
+      const std::string marker = loaded_stem + ".indirect";
       if (g_spirv_preload.Contains(marker)) {
         indirect_fetch_shaders.insert(hash);
       } else if (g_spirv_preload.KnownMissing(marker)) {
@@ -2936,6 +2989,8 @@ struct Backend::Impl {
     std::memcpy(dst, convert_scratch.data(), size_t(size));
   }
 
+  std::vector<uint8_t> guest_buffer_scratch;
+
   template <class F>
   const RenderBuffer* GuestBuffer(uint64_t key, uint32_t physical, const uint8_t* guest, uint64_t guest_size,
                                   uint64_t host_size, const F& convert) {
@@ -2976,10 +3031,18 @@ struct Backend::Impl {
     b.full_frame = frame;
     if (guest_size > kSmallBuffer) b.sampled = SampledHash(guest, guest_size);
     if (!b.buffer || b.content != content || b.size != host_size) {
+      // Guest streaming can rewrite a buffer between the cache lookup and conversion.
+      // Cache the hash of the same bytes we convert so stale geometry is rechecked next frame.
+      if (guest_buffer_scratch.size() < guest_size) guest_buffer_scratch.resize(size_t(guest_size));
+      const auto* source = guest_buffer_scratch.data();
+      if (guest_size) std::memcpy(guest_buffer_scratch.data(), guest, size_t(guest_size));
+      content = Hash(source, guest_size);
+      if (guest_size > kSmallBuffer) b.sampled = SampledHash(source, guest_size);
       if (b.buffer) dead_buffers.push_back(std::move(b.buffer));  // an in-flight frame may read it
       b.buffer = device->createBuffer(RenderBufferDesc::UploadBuffer(
           std::max<uint64_t>(host_size, 16), RenderBufferFlag::VERTEX | RenderBufferFlag::INDEX));
-      ConvertInto(static_cast<uint8_t*>(b.buffer->map()), host_size, convert);
+      ConvertInto(static_cast<uint8_t*>(b.buffer->map()), host_size,
+                  [&](uint8_t* out) { convert(out, source); });
       conv_bytes[3] += host_size;
       conv_draws[3]++;
       b.content = content;
@@ -2996,7 +3059,7 @@ struct Backend::Impl {
 
   uint32_t TryBC1Resolve(RenderCommandList* list, uint32_t address, ResolvedTexture& r,
                          const uint32_t words[6]) {
-#if defined(__linux__) && !defined(__ANDROID__)
+#if (defined(__linux__) || defined(__APPLE__)) && !GTAV_MOBILE
     if (!r.texture || r.descriptor < kFirstTextureDescriptor || r.depth_copy ||
         r.format != RenderFormat::R16G16B16A16_SNORM ||
         (r.fetch_words[1] & 0x3F) != 26 || r.width != 16 || r.height != 16 ||
@@ -3022,6 +3085,8 @@ struct Backend::Impl {
 
 
 
+    // Both footprints use the same byte pitch: one RGBA16 texel and one BC1
+    // block each hold eight bytes. The BC1 footprint expresses its pitch in pixels.
     constexpr uint32_t kSourceRow = 64, kBC1Row = kSourceRow * 4;
     constexpr uint64_t kBytes = uint64_t(kSourceRow) * 16 * 8;
     if (!r.bc1_texture) {
@@ -3613,7 +3678,7 @@ struct Backend::Impl {
     VertexElement elements[kMaxVertexElements];
     vertex_layout::HostLayout vl;
     uint64_t layout_hash = 0;
-    uint64_t stream_hash[kMaxStreams] = {};
+    uint64_t conversion_hash = 0;
   } layout_memo;
   const LayoutMemo& Layout(const DrawCommand& d) {
     auto& m = layout_memo;
@@ -3623,8 +3688,15 @@ struct Backend::Impl {
     std::memcpy(m.elements, d.elements, sizeof(VertexElement) * d.element_count);
     vertex_layout::Build(d, &m.vl);
     m.layout_hash = LayoutHash(m.vl);
-    for (uint32_t s = 0; s < kMaxStreams; s++)
-      m.stream_hash[s] = Hash(m.vl.elements, sizeof(RenderInputElement) * m.vl.element_count, s);
+    // The host layout only describes repacked vertices. Two guest declarations can
+    // produce the same host layout while decoding different offsets or data types.
+    uint32_t guest_elements[kMaxVertexElements][2];
+    for (uint32_t n = 0; n < m.vl.element_count; n++) {
+      const auto& element = d.elements[m.vl.guest_index[n]];
+      guest_elements[n][0] = element.offset;
+      guest_elements[n][1] = element.type;
+    }
+    m.conversion_hash = Hash(guest_elements, sizeof(guest_elements[0]) * m.vl.element_count, m.layout_hash);
     return m;
   }
 
@@ -3762,6 +3834,7 @@ struct Backend::Impl {
     // Warm-up records: only pipelines whose shaders are the SPIR-V files of their hashes. Not while
     // the pixel shader is still being translated: the draw then goes out depth-only under the same
     // key, and a record of that (ps 0) made every later run draw those surfaces unlit (grey world).
+    // Shader variants also bypass warm-up records, which refer to the unversioned SPIR-V files.
     if (vs && ps != diag_flat_ps.get() && !TileOverride(ps_hash) && (ps || !ps_hash)) {
       PipelineBytesWriter w;
       uint8_t has_gs = desc.geometryShader != nullptr;
@@ -4017,7 +4090,7 @@ struct Backend::Impl {
     struct SiteKey {
       uint64_t layout, vs;
       uint32_t start, count, base_vertex, index_address, indexed;
-    } k{decl.layout_hash, d.vs_hash, d.start, d.count, uint32_t(d.base_vertex), d.index_address, d.indexed};
+    } k{decl.conversion_hash, d.vs_hash, d.start, d.count, uint32_t(d.base_vertex), d.index_address, d.indexed};
     uint64_t site = Hash(&d.streams, sizeof(d.streams), Hash(&k, sizeof(k)));
     uint64_t content = Hash(rect_src.data(), rect_src.size() * sizeof(uint32_t), site);
     for (uint32_t s = 0; s < kMaxStreams; s++)
@@ -4517,16 +4590,17 @@ struct Backend::Impl {
       const uint8_t* guest = inline_data ? f.At(d.inline_vertices)
                              : snapped   ? f.At(d.snap_stream[s])
                                          : mem->TranslatePhysical(sb.address + sb.offset);
-      uint64_t key = Hash(&sb, sizeof(sb), decl.stream_hash[s]);
+      uint64_t key = Hash(&sb, sizeof(sb), decl.conversion_hash ^ s);
       StreamJob job;
       job.guest = guest, job.stride = stride, job.host_stride = host_stride, job.vertices = vertices;
       for (uint32_t n = 0; n < vl.element_count; n++) {
         if (vl.elements[n].slotIndex != s) continue;
         job.elements[job.count++] = {vl.info[n], d.elements[vl.guest_index[n]].offset, vl.host_offset[n]};
       }
-      auto convert = [&](uint8_t* out) {
+      auto convert = [&](uint8_t* out, const uint8_t* source) {
         StreamJob j = job;
         j.out = out;
+        j.guest = source;
         ConvertStream(j);
       };
       RenderBufferReference ref;
@@ -4546,7 +4620,7 @@ struct Backend::Impl {
           job.out = a.cpu;
           converter->Push(job);
         } else {
-          ConvertInto(a.cpu, uint64_t(vertices) * host_stride, convert);
+          ConvertInto(a.cpu, uint64_t(vertices) * host_stride, [&](uint8_t* out) { convert(out, guest); });
         }
         ref = RenderBufferReference(a.buffer, a.offset);
       } else {
@@ -4561,6 +4635,7 @@ struct Backend::Impl {
     // still big-endian): one record per declared element, see vfetchIndirect in shader_common.h.
     if (indirect_fetch_shaders.count(d.vs_hash)) {
       uint64_t raw[kMaxStreams] = {};
+      uint32_t raw_endian[kMaxStreams] = {};
       bool from_resolve[kMaxStreams] = {};
       for (uint32_t n = 0; n < d.element_count; n++) {
         const auto& e = d.elements[n];
@@ -4568,24 +4643,30 @@ struct Backend::Impl {
         if (location >= 32 || e.stream >= kMaxStreams) continue;
         const auto& sb = d.streams[e.stream];
         bool inline_data = d.is_inline && e.stream == 0;
-        if (!raw[e.stream] && !inline_data && !sb.offset) {
-          raw[e.stream] = ResolvedMemory(list, sb.address);
-          from_resolve[e.stream] = raw[e.stream] != 0;
-        }
         if (!raw[e.stream]) {
-          uint32_t bytes = inline_data ? d.inline_size : sb.size > sb.offset && sb.address ? sb.size - sb.offset : 0;
-          if (!bytes) continue;
-          auto a = upload.Allocate(bytes, 16);
-          std::memcpy(a.cpu, inline_data ? f.At(d.inline_vertices) : mem->TranslatePhysical(sb.address + sb.offset),
-                      bytes);
-          raw[e.stream] = a.gpu;
+          auto& endian = raw_endian[e.stream];
+          endian = sb.endian & 3;
+          if (!inline_data && !sb.offset) {
+            const bool half4_stream = e.type == vertex_layout::kFloat16_4 && e.offset == 0 && sb.stride == 8;
+            raw[e.stream] = ResolvedMemory(list, sb.address, half4_stream, endian);
+            from_resolve[e.stream] = raw[e.stream] != 0;
+          }
+          if (!raw[e.stream]) {
+            uint32_t bytes = inline_data ? d.inline_size : sb.size > sb.offset && sb.address ? sb.size - sb.offset : 0;
+            if (!bytes) continue;
+            auto a = upload.Allocate(bytes, 16);
+            std::memcpy(a.cpu, inline_data ? f.At(d.inline_vertices) : mem->TranslatePhysical(sb.address + sb.offset),
+                        bytes);
+            raw[e.stream] = a.gpu;
+          }
         }
         if (dumping) {
           const uint8_t* g = mem->TranslatePhysical(sb.address + sb.offset);
           dump_log += fmt::format("indirect loc {} stream {} {} addr {:08X} size {} offset {} stride {} endian {} elem+{} "
-                                  "type {:06X} words {:08X} {:08X} {:08X} {:08X}\n",
-                                  location, e.stream, from_resolve[e.stream] ? "gpu-resolve" : "guest-mem", sb.address, sb.size, sb.offset, sb.stride, sb.endian, e.offset,
-                                  e.type, be32(g), be32(g + 4), be32(g + 8), be32(g + 12));
+                                  "type {:06X} fetch endian {} words {:08X} {:08X} {:08X} {:08X}\n",
+                                  location, e.stream, from_resolve[e.stream] ? "gpu-resolve" : "guest-mem", sb.address,
+                                  sb.size, sb.offset, sb.stride, sb.endian, e.offset, e.type, raw_endian[e.stream],
+                                  be32(g), be32(g + 4), be32(g + 8), be32(g + 12));
           for (uint32_t row = 0; row < 8; row++) {
             uint32_t at = row < 4 ? row * 16 : 0x1000 + (row - 4) * 16;
             if (at + 16 > sb.size) break;
@@ -4594,7 +4675,7 @@ struct Backend::Impl {
           }
         }
         uint8_t* record = shared_cpu + kIndirectFetchRecords + location * 32;
-        uint64_t address = raw[e.stream] | (sb.endian & 3);
+        uint64_t address = raw[e.stream] | raw_endian[e.stream];
         uint32_t fields[3] = {sb.stride / 4, uint32_t(e.offset / 4), e.type};
         std::memcpy(record, &address, 8);
         std::memcpy(record + 8, fields, sizeof(fields));
@@ -4884,11 +4965,11 @@ struct Backend::Impl {
       }
       const uint8_t* guest = index_data;
       uint32_t unit = d.index32 ? 4 : 2;
-      auto swap = [&](uint8_t* out) { SwapIndices(out, guest, index_bytes, unit); };
+      auto swap = [&](uint8_t* out, const uint8_t* source) { SwapIndices(out, source, index_bytes, unit); };
       RenderBufferReference ib_ref;
       if (inline_indices) {  // CPU-written per draw: per-frame upload memory, never cached
         auto a = upload.Allocate(index_bytes, 16);
-        ConvertInto(a.cpu, index_bytes, swap);
+        ConvertInto(a.cpu, index_bytes, [&](uint8_t* out) { swap(out, guest); });
         ib_ref = RenderBufferReference(a.buffer, a.offset);
       } else {
         uint64_t key = Hash(&d.index_address, 4, d.index_size ^ (uint64_t(unit) << 40));
@@ -5248,12 +5329,20 @@ struct Backend::Impl {
 
   // Device address of the guest-layout copy of the latest resolve to `address`, or 0 when there
   // is none (or its format is not handled): callers then read guest memory.
-  uint64_t ResolvedMemory(RenderCommandList* list, uint32_t address) {
+  uint64_t ResolvedMemory(RenderCommandList* list, uint32_t address, bool half4_stream, uint32_t& fetch_endian) {
     auto latest = resolved_latest.find(address);
     if (latest == resolved_latest.end() || !memory_pipeline) return 0;
     ResolvedTexture& r = resolved[latest->second];
     GuestLayout g;
     if (!GuestLayoutOf(r, &g)) return 0;
+    // The native packer writes resolved RGBA16F texels in component order. For a half4 fetch,
+    // use the packer's 8-in-16 byte order. Using the guest binding's 8-in-32 here swaps X/Y and
+    // Z/W, exchanging particle height and age and sending sun tiles to the wrong lighting pass.
+    using rex::graphics::xenos::Endian;
+    if (half4_stream && r.format == RenderFormat::R16G16B16A16_FLOAT &&
+        g.endian == uint32_t(Endian::k8in16) && fetch_endian == uint32_t(Endian::k8in32)) {
+      fetch_endian = g.endian;
+    }
     auto& m = memory_images[address];
     if (m.buffer && m.serial == r.serial && m.size >= g.size) return m.gpu;
     if (!m.buffer || m.size < g.size) {
@@ -5457,7 +5546,7 @@ struct Backend::Impl {
   // encoder plus tile loads/stores: ~70 resolves a frame cost ~9 ms on the M1).
   static constexpr uint32_t kFetchDests = 4096;
   bool fetch_resolves = false;      // available (macOS, unless GTAV_NATIVE_FETCH_RESOLVE=0 at start)
-  bool use_fetch_resolves = true;   // --gtav_native_fetch_resolves (live)
+  bool use_fetch_resolves = false;  // --gtav_native_fetch_resolves (live)
   std::unique_ptr<RenderShader> fetch_vs, fetch_ps[4];
   std::unique_ptr<RenderDescriptorSet> fetch_dest_set;  // storage views of the resolve textures
   std::unique_ptr<RenderPipelineLayout> fetch_layout;
@@ -5720,6 +5809,18 @@ struct Backend::Impl {
                                                                     : src->format;
     // A multisampled source is resolved by the hardware, which needs matching formats.
     if (!depth_resolve && src->msaa) dst_format = src->format;
+    // The ocean updates its tiled height and velocity fields through the same 128x128 EDRAM
+    // region several times per frame. MoltenVK's in-pass copies corrupt that feedback loop:
+    // heights reach the game's +/-2000 limit and stretch the surface above the beach.
+    const bool wave_field = !depth_resolve && dst_format == RenderFormat::R32_FLOAT &&
+                            dw == 128 && dh == 128 && (words[0] >> 31) && surface.pitch == 160 &&
+                            source == 0 && regs::Color(r, 0).base == 0;
+    // The rain simulation samples its previous position and velocity textures each frame.
+    // MoltenVK's in-pass copies lose that state, leaving the drops at a single position.
+    const bool rain_state = source < 2 && dst_format == RenderFormat::R16G16B16A16_FLOAT &&
+                            dw == 32 && (dh == 8 || dh == 32 || dh == 512) && (words[0] >> 31) &&
+                            surface.pitch == 80 && regs::Color(r, 0).base == 0x180;
+    const bool allow_fetch = !wave_field && !rain_state;
     // Cube destinations get six faces, mip-chained ones their mips. These are written by the
     // copy shader; a multisampled source is first resolved into a single-sampled scratch target.
     bool cube = ((words[5] >> 9) & 3) == 3 && dw == dh;
@@ -5757,7 +5858,8 @@ struct Backend::Impl {
                                              : RenderTextureDesc::Texture2D(Sz(dw, s), Sz(dh, s), 1, dst_format);
         // Storage use costs the texture its lossless compression on Apple GPUs (every later read
         // and the copy got slower): only small destinations, where the pass saved matters more.
-        const bool storage = (fetch_resolves || compute_resolves) && shader_copy && !depth_resolve && s == 1.0f &&
+        const bool storage = (compute_resolves || (fetch_resolves && allow_fetch)) && shader_copy &&
+                             !depth_resolve && s == 1.0f &&
                              FetchStorable(dst_format) && fetch_dest_next < kFetchDests &&
                              uint64_t(dw) * dh <= uint64_t(std::max(0, REXCVAR_GET(gtav_native_storage_max_texels)));
         if (storage) desc.flags |= RenderTextureFlag::STORAGE;
@@ -5830,7 +5932,7 @@ struct Backend::Impl {
       src_descriptor = scratch.descriptor;
     }
     bool in_pass = false;
-    if (shader_copy && !depth_resolve && s == 1.0f &&
+    if (allow_fetch && shader_copy && !depth_resolve && s == 1.0f &&
         FetchResolve(list, r, src, int(source), dst, dst_format, x1, y1, x2, y2, px, py)) {
       in_pass = true;  // copied inside the source's render pass, which goes on
       if (seqdiag) {
@@ -6326,14 +6428,18 @@ void Backend::WriteDump() {
   std::string dir = LogPath(fmt::format("native_dump/frame_{}", s.dump_frame));
   std::filesystem::create_directories(dir);
   const uint8_t* px = static_cast<const uint8_t*>(s.dump_readback->map());
+  constexpr uint32_t pixels_per_image = Impl::kDumpW * Impl::kDumpH;
+  std::vector<uint8_t> image_rgb(pixels_per_image * 3);
   FILE* index = std::fopen((dir + "/index.txt").c_str(), "w");
   for (size_t i = 0; i < s.dump_infos.size(); i++) {
     const auto& d = s.dump_infos[i];
     std::string name = fmt::format("{}/{:03}_{:08X}_f{}_{}x{}.ppm", dir, i, d.address, d.format, d.width, d.height);
     if (FILE* f = std::fopen(name.c_str(), "wb")) {
       std::fprintf(f, "P6\n%u %u\n255\n", Impl::kDumpW, Impl::kDumpH);
-      const uint8_t* p = px + i * Impl::kDumpW * Impl::kDumpH * 4;
-      for (uint32_t k = 0; k < Impl::kDumpW * Impl::kDumpH; k++) std::fwrite(p + 4 * k, 1, 3, f);
+      const uint8_t* p = px + i * pixels_per_image * 4;
+      for (uint32_t k = 0; k < pixels_per_image; k++)
+        std::memcpy(image_rgb.data() + 3 * k, p + 4 * k, 3);
+      std::fwrite(image_rgb.data(), 1, image_rgb.size(), f);
       std::fclose(f);
     }
     if (index)
@@ -6350,10 +6456,9 @@ void Backend::WriteDump() {
         for (uint32_t y = 0; y < Impl::kDumpH; y++)
           for (uint32_t x = 0; x < Impl::kDumpW; x++) {
             uint32_t sx = x * emu.width / Impl::kDumpW, sy = y * emu.height / Impl::kDumpH;
-            uint8_t rgb[3];
-            DisplayTexel(emu, sx, sy, rgb);
-            std::fwrite(rgb, 1, 3, f);
+            DisplayTexel(emu, sx, sy, image_rgb.data() + (y * Impl::kDumpW + x) * 3);
           }
+        std::fwrite(image_rgb.data(), 1, image_rgb.size(), f);
         std::fclose(f);
       }
     }

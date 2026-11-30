@@ -81,7 +81,17 @@ void ShowError(NSString* text) {
 }
 
 bool StartGame(std::wstring* error) {
+  if (!IsMacRuntimeCurrent(g_root, g_home)) {
+    *error = L"Press Install to rebuild the game library for this version of GTAV.";
+    return false;
+  }
   return SyncRuntime(g_root, g_home, error) && LaunchGame(g_home, error, g_game_args);
+}
+
+NSString* InstallStatus() {
+  if (IsMacRuntimeCurrent(g_root, g_home)) return @"Installed. Press Play, or Install to redo setup.";
+  if (IsInstalled(g_home)) return @"Press Install to rebuild the game library for this version.";
+  return @"Pick the three inputs, then press Install.";
 }
 
 // "--unattended": no window; installs from the three paths in <home>/data/launcher.ini (one per
@@ -280,8 +290,7 @@ class WindowUi : public InstallUi {
   _play = [self button:@"Play" frame:NSMakeRect(w - 120, 14, 104, 32) action:@selector(play:)];
   _play.keyEquivalent = @"\r";
   [self setBusy:false];
-  _stage.stringValue = IsInstalled(g_home) ? @"Installed. Press Play, or Install to redo setup."
-                                            : @"Pick the three inputs, then press Install.";
+  _stage.stringValue = InstallStatus();
   [_window center];
   [_window makeKeyAndOrderFront:nil];
   [NSApp activateIgnoringOtherApps:YES];
@@ -295,7 +304,7 @@ class WindowUi : public InstallUi {
   _install.title = busy ? @"Cancel" : @"Install";
   _iphone.enabled = !busy && IsInstalled(g_home);
   _android.enabled = !busy && IsInstalled(g_home);
-  _play.enabled = !busy && IsInstalled(g_home);
+  _play.enabled = !busy && IsMacRuntimeCurrent(g_root, g_home);
 }
 
 - (void)choose:(NSButton*)sender {
@@ -317,9 +326,8 @@ class WindowUi : public InstallUi {
   if (home.empty() || !home.is_absolute()) return;
   g_home = home;
   [NSUserDefaults.standardUserDefaults setObject:_home.stringValue forKey:@"GameFolder"];
-  _play.enabled = !_busy && IsInstalled(g_home);
-  _stage.stringValue = IsInstalled(g_home) ? @"Installed. Press Play, or Install to redo setup."
-                                            : @"Pick the three inputs, then press Install.";
+  _play.enabled = !_busy && IsMacRuntimeCurrent(g_root, g_home);
+  _stage.stringValue = InstallStatus();
 }
 
 - (void)controlTextDidEndEditing:(NSNotification*)n {
@@ -467,8 +475,8 @@ class WindowUi : public InstallUi {
 
 int main(int argc, char** argv) {
   // Input-attachment resolves alternate lit/dark frames on M1 / MoltenVK. Disable
-  // them before the game creates its render resources, as on iOS; an explicit
-  // GTAV_NATIVE_FETCH_RESOLVE=1 still allows testing the optimization.
+  // them before the game creates its render resources, as on iOS. Testing the optimization
+  // requires GTAV_NATIVE_FETCH_RESOLVE=1 and --gtav_native_fetch_resolves=true.
   setenv("GTAV_NATIVE_FETCH_RESOLVE", "0", 0);
   @autoreleasepool {
     g_root = fs::path(NSBundle.mainBundle.resourcePath.UTF8String) / "gtav";
@@ -503,7 +511,7 @@ int main(int argc, char** argv) {
     bool option = (NSEvent.modifierFlags & NSEventModifierFlagOption) != 0;
     std::wstring error;
     // The common case: installed, start the game and get out of the way.
-    if (!setup && !option && IsInstalled(g_home)) {
+    if (!setup && !option && IsMacRuntimeCurrent(g_root, g_home)) {
       if (StartGame(&error)) return 0;
       ShowError(NS(error));
     }

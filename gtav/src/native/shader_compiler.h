@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "shader_cache_version.h"
+
 namespace gtav::native {
 
 // Called for every shader the game creates; queues the ones without SPIR-V.

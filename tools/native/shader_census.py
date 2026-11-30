@@ -6,6 +6,8 @@ usage: python3 shader_census.py SHADER_DIR OUT_DIR [-j N] [--limit N]
 import collections, concurrent.futures as cf, os, pathlib, re, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+CACHE_SUFFIX = re.search(r'kSpirvCacheSuffix\[\] = "([^"]+)"',
+                         (ROOT / 'gtav/src/native/shader_cache_version.h').read_text())[1]
 WIN = os.name == 'nt'
 XR = pathlib.Path(os.environ['GTAV_XR']) if 'GTAV_XR' in os.environ else (
     ROOT / ('build-xr/XenosRecomp/XenosRecomp.exe' if WIN else 'build/xenosrecomp/XenosRecomp/XenosRecomp'))
@@ -34,7 +36,7 @@ def run(path, out):
     name = path.stem
     pixel = name.startswith('ps_')
     hlsl = out / 'hlsl' / f'{name}.hlsl'
-    spv = out / 'spirv' / f'{name}.spv'
+    spv = out / 'spirv' / f'{name}{CACHE_SUFFIX}.spv'
     r = subprocess.run([str(XR), str(path), str(hlsl), str(XR_INCLUDE)], capture_output=True, text=True,
                        env=ENV, timeout=120)
     if r.returncode != 0 or not hlsl.exists():
@@ -46,7 +48,7 @@ def run(path, out):
         return name, 'dxc', norm(errs[0].split('error:', 1)[1] if errs else r.stderr[-160:])
     # Vertex shaders with computed-index fetches need the raw streams; the native renderer looks
     # for this marker next to the SPIR-V.
-    marker = out / 'spirv' / f'{name}.indirect'
+    marker = out / 'spirv' / f'{name}{CACHE_SUFFIX}.indirect'
     if '= vfetchIndirect(' in hlsl.read_text():
         marker.touch()
     elif marker.exists():

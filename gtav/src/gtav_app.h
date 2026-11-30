@@ -13,6 +13,7 @@
 #include "bug_report.h"
 #include "native/touch_controls.h"
 #include <rex/system/kernel_state.h>
+#include <rex/system/xam/user_profile.h>
 #include <rex/ui/presenter.h>
 #include <rex/runtime.h>
 #include <rex/ui/windowed_app_context.h>
@@ -74,6 +75,12 @@ class GtavApp : public rex::ReXApp {
   // GTAV_SHOT_DIR=<dir> [GTAV_SHOT_SECS=<n>, default 30]: every n seconds save the guest
   // output as <dir>/shot_<seconds>.ppm. For checking unattended boots (no screen capture needed).
   void OnPostSetup() override {
+    auto* kernel = runtime()->kernel_state();
+    gtav::native::menu::SetAchievementProfile(&kernel->achievements(), kernel->user_profile()->name());
+    achievement_notice_ = kernel->achievements().RegisterNotificationCallback(
+        [](const rex::system::AchievementEvent& event) {
+          gtav::native::menu::QueueAchievementNotice(event.achievement.label, event.achievement.gamerscore);
+        });
     // The previous run crashed: its logs are zipped for a GitHub issue right away, and the
     // settings menu shows where (bug_report.cpp).
     if (std::string report = gtav::bug_report::CreateIfLastRunCrashed(); !report.empty())
@@ -87,6 +94,10 @@ class GtavApp : public rex::ReXApp {
     // The settings menu (controller: RB + Back) takes the pad while open: the game sees no input.
     if (auto* input = static_cast<rex::input::InputSystem*>(runtime() ? runtime()->input_system() : nullptr))
       input->SetActiveCallback([] { return !gtav::native::menu::IsOpen(); });
+#elif defined(__APPLE__) && !TARGET_OS_IPHONE
+    // SDL still delivers guide navigation to the overlay while guest input is suspended.
+    if (auto* input = static_cast<rex::input::InputSystem*>(runtime()->input_system()))
+      input->SetActiveCallback([] { return !gtav::native::menu::IsGuideOpen(); });
 #endif
     const char* dir = std::getenv("GTAV_SHOT_DIR");
     if (!dir) return;
@@ -115,7 +126,12 @@ class GtavApp : public rex::ReXApp {
       }
     }).detach();
   }
-  void OnShutdown() override { shutting_down_ = true; }
+  void OnShutdown() override {
+    shutting_down_ = true;
+    if (achievement_notice_)
+      runtime()->kernel_state()->achievements().UnregisterCallback(achievement_notice_);
+    gtav::native::menu::SetAchievementProfile(nullptr, {});
+  }
 #if defined(__APPLE__) && TARGET_OS_IPHONE
   // iPhone release: the game data is installed on the phone by the setup screen (ios_setup.h) into
   // Documents/data, the Mac install's layout. A dev build passes its own roots in args.txt.
@@ -142,5 +158,6 @@ class GtavApp : public rex::ReXApp {
   // void OnConfigurePaths(rex::PathConfig& paths) override {}
 
  private:
+  rex::system::AchievementListenerHandle achievement_notice_ = 0;
   std::atomic<bool> shutting_down_{false};
 };
