@@ -2059,6 +2059,91 @@ struct Backend::Impl {
     list->drawInstanced(3, 1, 0, 0);
   }
 
+  // Ambient bars (--gtav_native_ambient_bars): the frame shrunk into a tiny target, then stretched
+  // over the screen blurred and darkened before the picture is drawn over it (see native_blit.hlsl).
+  static constexpr uint32_t kAmbientW = 32, kAmbientH = 18;
+  std::unique_ptr<RenderShader> ambient_shrink_ps, ambient_fill_ps;
+  std::unique_ptr<RenderPipeline> ambient_shrink_pipeline, ambient_fill_pipeline;
+  RenderFormat ambient_fill_format = RenderFormat::UNKNOWN;
+  std::unique_ptr<RenderTexture> ambient_tex;
+  std::unique_ptr<RenderTextureView> ambient_view;
+  std::unique_ptr<RenderFramebuffer> ambient_fb;
+  uint32_t ambient_descriptor = 0;
+  RenderGraphicsPipelineDesc AmbientPipelineDesc(const RenderShader* ps, RenderFormat format) {
+    RenderGraphicsPipelineDesc desc;
+    desc.pipelineLayout = layout.get();
+    desc.vertexShader = blit_vs.get();
+    desc.pixelShader = ps;
+    desc.renderTargetCount = 1;
+    desc.renderTargetFormat[0] = format;
+    desc.renderTargetBlend[0] = RenderBlendDesc::Copy();
+    return desc;
+  }
+  void BindBlitSets(RenderCommandList* list, const RenderPipeline* pipeline) {
+    list->setGraphicsPipelineLayout(layout.get());
+    list->setPipeline(pipeline);
+    list->setGraphicsDescriptorSet(texture_set.get(), 0);
+    list->setGraphicsDescriptorSet(texture_set.get(), 1);
+    list->setGraphicsDescriptorSet(texture_set.get(), 2);
+    list->setGraphicsDescriptorSet(sampler_set.get(), 3);
+  }
+  // Shrinks `descriptor` into the ambient target (binds its framebuffer); 0 when it cannot.
+  uint32_t AmbientShrink(RenderCommandList* list, uint32_t descriptor) {
+    if (!ambient_tex) {
+      auto shrink = device->createShader(g_native_ambient_shrink_ps, sizeof(g_native_ambient_shrink_ps),
+                                         "PSAmbientShrink", RenderShaderFormat::SPIRV);
+      auto fill = device->createShader(g_native_ambient_fill_ps, sizeof(g_native_ambient_fill_ps),
+                                       "PSAmbientFill", RenderShaderFormat::SPIRV);
+      if (!shrink || !fill) return 0;
+      constexpr auto format = RenderFormat::R8G8B8A8_UNORM;
+      auto pipeline = device->createGraphicsPipeline(AmbientPipelineDesc(shrink.get(), format));
+      auto texture = device->createTexture(RenderTextureDesc::ColorTarget(kAmbientW, kAmbientH, format));
+      if (!pipeline || !texture) return 0;
+      auto view = texture->createTextureView(RenderTextureViewDesc::Texture2D(format));
+      const RenderTexture* color = texture.get();
+      auto fb = device->createFramebuffer(RenderFramebufferDesc(&color, 1));
+      if (!view || !fb) return 0;
+      const uint32_t slot = AllocDescriptor();
+      if (slot < kFirstTextureDescriptor) return 0;
+
+      ambient_shrink_ps = std::move(shrink);
+      ambient_fill_ps = std::move(fill);
+      ambient_shrink_pipeline = std::move(pipeline);
+      ambient_tex = std::move(texture);
+      ambient_view = std::move(view);
+      ambient_fb = std::move(fb);
+      ambient_descriptor = slot;
+      texture_set->setTexture(slot, ambient_tex.get(), RenderTextureLayout::SHADER_READ, ambient_view.get());
+    }
+    InvalidateDrawState();
+    Transition(list, ambient_tex.get(), RenderTextureLayout::COLOR_WRITE);
+    list->setFramebuffer(ambient_fb.get());
+    bound_fb = nullptr;
+    list->setViewports(RenderViewport(0, 0, float(kAmbientW), float(kAmbientH)));
+    list->setScissors(RenderRect(0, 0, int32_t(kAmbientW), int32_t(kAmbientH)));
+    BindBlitSets(list, ambient_shrink_pipeline.get());
+    uint32_t push[4] = {descriptor, blit_sampler, kAmbientW, kAmbientH};
+    list->setGraphicsPushConstants(0, push, 0, sizeof(push));
+    list->drawInstanced(3, 1, 0, 0);
+    Transition(list, ambient_tex.get(), RenderTextureLayout::SHADER_READ);
+    return ambient_descriptor;
+  }
+  // The shrunken frame over the whole bound framebuffer (w x h), darkened to `brightness`.
+  bool AmbientFill(RenderCommandList* list, uint32_t descriptor, uint32_t w, uint32_t h, float brightness,
+                   RenderFormat format) {
+    InvalidateDrawState();
+    if (!ambient_fill_pipeline || ambient_fill_format != format) {
+      ambient_fill_pipeline = device->createGraphicsPipeline(AmbientPipelineDesc(ambient_fill_ps.get(), format));
+      ambient_fill_format = format;
+    }
+    if (!ambient_fill_pipeline) return false;
+    BindBlitSets(list, ambient_fill_pipeline.get());
+    uint32_t push[5] = {descriptor, blit_sampler, w, h, std::bit_cast<uint32_t>(brightness)};
+    list->setGraphicsPushConstants(0, push, 0, sizeof(push));
+    list->drawInstanced(3, 1, 0, 0);
+    return true;
+  }
+
   // FPS counter (PSDigits) over the bound framebuffer, top-left corner at (x, y).
   std::unique_ptr<RenderShader> digits_ps;
   std::unique_ptr<RenderPipeline> digits_pipeline;
@@ -6564,6 +6649,15 @@ void Backend::DrawCounter(RenderCommandList* list, uint32_t value, int32_t x, in
 
 void Backend::Blit(RenderCommandList* list, uint32_t descriptor, RenderFormat target_format) {
   impl_->BlitTo(list, descriptor, target_format);
+}
+
+uint32_t Backend::AmbientShrink(RenderCommandList* list, uint32_t descriptor) {
+  return impl_->AmbientShrink(list, descriptor);
+}
+
+bool Backend::AmbientFill(RenderCommandList* list, uint32_t descriptor, uint32_t w, uint32_t h, float brightness,
+                          RenderFormat target_format) {
+  return impl_->AmbientFill(list, descriptor, w, h, brightness, target_format);
 }
 
 void Backend::WriteDump() {
