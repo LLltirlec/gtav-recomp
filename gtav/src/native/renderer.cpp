@@ -1003,7 +1003,7 @@ class Renderer {
   }
 
   // --gtav_native_flicker_catch: every presented frame is copied to a per-slot readback buffer;
-  // once its fence passed, a 160x90 luminance grid is compared with the frames before and after.
+  // once its fence passed, a 160x90 grid is compared with the frames before and after.
   // Frame n-1 is a one-frame glitch where it differs strongly from both neighbours while n-2 and n
   // agree (a triangle or plane that exists for one frame; camera motion does not revert). Frames
   // n-2, n-1 and n go to logs/flicker as PPM.
@@ -1061,16 +1061,27 @@ class Renderer {
       // blocks. At least 6 blocks at least half odd.
       constexpr uint32_t kBw = kGw / 4, kBh = (kGh + 3) / 4;
       uint32_t block_odd[kBw * kBh] = {};
+      uint32_t block_blue[kBw * kBh] = {};
+      auto blue_bias = [](const uint8_t* sample) { return int(sample[2]) - std::max(sample[0], sample[1]); };
       for (uint32_t y = 0; y < kGh; y++)
         for (uint32_t x = 0; x < kGw; x++) {
-          uint32_t i = y * kGw + x;
-          int a = g0[i], b = g1[i], c = grid[i];
-          if (std::abs(b - a) > 40 && std::abs(b - c) > 40 && std::abs(a - c) < 16) block_odd[(y / 4) * kBw + x / 4]++;
+          const uint32_t i = y * kGw + x, block = (y / 4) * kBw + x / 4;
+          const int a = g0[i], b = g1[i], c = grid[i];
+          if (std::abs(b - a) > 40 && std::abs(b - c) > 40 && std::abs(a - c) < 16) block_odd[block]++;
+          // A blue streak over a dark fade can be too dim to trip the luminance threshold.
+          if (a < 24 && c < 24 && std::abs(a - c) < 12) {
+            const size_t offset = 3 * ((y * kStep + kStep / 2) * kShotW + x * kStep + kStep / 2);
+            const int before = blue_bias(flick_hist_rgb_[0].data() + offset);
+            const int middle = blue_bias(flick_hist_rgb_[1].data() + offset);
+            const int after = blue_bias(rgb.data() + offset);
+            if (middle > 24 && middle - std::max(before, after) > 24 && std::abs(before - after) < 12)
+              block_blue[block]++;
+          }
         }
       uint32_t odd = 0, x0 = kGw, y0 = kGh, x1 = 0, y1 = 0;
       for (uint32_t by = 0; by < kBh; by++)
         for (uint32_t bx = 0; bx < kBw; bx++)
-          if (block_odd[by * kBw + bx] >= 8) {
+          if (block_odd[by * kBw + bx] >= 8 || block_blue[by * kBw + bx] >= 4) {
             odd++;
             x0 = std::min(x0, bx * 4), y0 = std::min(y0, by * 4), x1 = std::max(x1, bx * 4 + 3), y1 = std::max(y1, by * 4 + 3);
           }

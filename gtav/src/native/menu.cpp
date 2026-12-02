@@ -58,6 +58,8 @@ std::chrono::steady_clock::time_point g_notice_until{};
 double g_notice_seconds = 0;  // counted from the first frame that shows it (boots take a while)
 std::string g_last_report;
 std::deque<std::string> g_achievement_notices;
+std::string g_achievement_notice;
+std::chrono::steady_clock::time_point g_achievement_until{};
 std::mutex g_profile_mutex;
 rex::system::AchievementManager* g_achievements = nullptr;
 std::string g_profile;
@@ -578,7 +580,7 @@ void QueueAchievementNotice(std::string title, uint32_t gamerscore) {
 
 ImDrawData* Frame(uint32_t w, uint32_t h, uint32_t fps, double frame_ms, uint32_t pending_shaders) {
   const bool touch_overlay = touch::Visible();
-  std::string notice;
+  std::string notice, achievement_notice;
   {
     std::lock_guard lock(g_notice_mutex);
     const auto now = std::chrono::steady_clock::now();
@@ -587,14 +589,17 @@ ImDrawData* Frame(uint32_t w, uint32_t h, uint32_t fps, double frame_ms, uint32_
       g_notice_seconds = 0;
       REXLOG_INFO("[native] on-screen notice shown: {}", g_notice);
     }
-    if (now >= g_notice_until && !g_achievement_notices.empty()) {
-      g_notice = std::move(g_achievement_notices.front());
+    if (now >= g_achievement_until && !g_achievement_notices.empty()) {
+      g_achievement_notice = std::move(g_achievement_notices.front());
       g_achievement_notices.pop_front();
-      g_notice_until = now + std::chrono::seconds(4);
+      g_achievement_until = now + std::chrono::seconds(4);
+      REXLOG_INFO("[native] achievement notice shown: {}", g_achievement_notice);
     }
     if (now < g_notice_until) notice = g_notice;
+    if (now < g_achievement_until) achievement_notice = g_achievement_notice;
   }
-  if (!IsOpen() && !touch_overlay && !pending_shaders && notice.empty()) return nullptr;
+  if (!IsOpen() && !touch_overlay && !pending_shaders && notice.empty() && achievement_notice.empty())
+    return nullptr;
   EnsureContext(h);
   ImGuiContext* previous = ImGui::GetCurrentContext();
   ImGui::SetCurrentContext(g_context);
@@ -639,6 +644,17 @@ ImDrawData* Frame(uint32_t w, uint32_t h, uint32_t fps, double frame_ms, uint32_
     dl->AddRectFilled(ImVec2(at.x - pad, at.y - pad), ImVec2(at.x + size.x + pad, at.y + size.y + pad),
                       IM_COL32(0, 0, 0, 200), 6.0f * g_scale);
     dl->AddText(at, IM_COL32(255, 220, 120, 255), notice.c_str());
+  }
+  if (!achievement_notice.empty()) {
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    const float pad = 10.0f * g_scale;
+    const float wrap_width = std::max(1.0f, std::min(float(w) - 4.0f * pad, 520.0f * g_scale));
+    const ImVec2 size = ImGui::CalcTextSize(achievement_notice.c_str(), nullptr, false, wrap_width);
+    const ImVec2 at((float(w) - size.x) * 0.5f, 6.0f * pad);
+    dl->AddRectFilled(ImVec2(at.x - pad, at.y - pad), ImVec2(at.x + size.x + pad, at.y + size.y + pad),
+                      IM_COL32(0, 0, 0, 220), 6.0f * g_scale);
+    dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(), at, IM_COL32(255, 220, 120, 255),
+                achievement_notice.c_str(), nullptr, wrap_width);
   }
   if (pending_shaders) {
     // First launch: the game's shaders are translated on this machine while it boots; the picture

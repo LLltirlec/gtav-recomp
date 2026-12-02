@@ -405,50 +405,67 @@ void OnDraw(uint32_t write, uint64_t vs_hash, const uint8_t* captured_vs) {
 }
 }  // namespace pm4scan
 
-// Copies the index slice and the vertex range a draw reaches into the same arena.
-static void SnapshotDrawData(DrawCommand& d, ByteArena& arena) {
+static uint32_t DeclaredStreams(const DrawCommand& d) {
+  uint32_t mask = 0;
+  for (uint32_t i = 0; i < d.element_count; i++)
+    if (d.elements[i].stream < kMaxStreams) mask |= 1u << d.elements[i].stream;
+  return mask;
+}
+
+// Copies the index slice and every vertex it references into the same arena.
+static void SnapshotDrawData(DrawCommand& d, ByteArena& arena, uint32_t streams) {
+  if (!streams || !d.count) return;
   auto* mem = REX_KERNEL_MEMORY();
   const size_t before = arena.size();
+  auto discard = [&] {
+    d.snap_index_size = 0;
+    arena.Shrink(arena.size() - before);
+  };
   auto push = [&](const uint8_t* data, uint32_t size) {
     uint32_t offset = uint32_t(arena.size());
     std::memcpy(arena.Grow(size), data, size);
     return offset;
   };
-  uint32_t first = d.start, last = d.start + d.count;  // vertices [first, last)
+  int64_t first = d.start, last = first + d.count;  // vertices [first, last)
   if (d.indexed) {
-    uint32_t isz = d.index32 ? 4 : 2;
+    const uint32_t isz = d.index32 ? 4 : 2;
     const uint8_t* ip = d.index_address ? mem->TranslatePhysical(d.index_address) : nullptr;
-    first = ~0u, last = 0;
-    if (ip && d.count && (uint64_t(d.start) + d.count) * isz <= d.index_size) {
-      ip += size_t(d.start) * isz;
-      d.snap_index = push(ip, d.count * isz);
-      d.snap_index_size = d.count * isz;
-      // Streaming can change guest memory between the copy and the scan. Use the indices
-      // that the renderer will actually replay to find the matching vertex range.
-      ip = arena.data() + d.snap_index;
-      for (uint32_t i = 0; i < d.count; i++) {
-        uint32_t v = isz == 4 ? be32(ip + 4 * i) : uint32_t(ip[2 * i] << 8 | ip[2 * i + 1]);
-        if (isz == 4 || v != 0xFFFF) first = std::min(first, v), last = std::max(last, v + 1);
-      }
-      if (first < last) first += uint32_t(d.base_vertex), last += uint32_t(d.base_vertex);
+    if (!ip || uint64_t(last) * isz > d.index_size) return;
+    d.snap_index_size = d.count * isz;
+    d.snap_index = push(ip + size_t(d.start) * isz, d.snap_index_size);
+    // Scan the stored indices themselves so the vertex window matches what the GPU will draw.
+    ip = arena.data() + d.snap_index;
+    first = int64_t{1} << 32;
+    last = 0;
+    const bool strip = d.primitive == 3 || d.primitive == 6;  // line strip or triangle strip
+    const uint32_t restart = d.index32 ? 0xFFFFFFFFu : 0xFFFFu;
+    for (uint32_t i = 0; i < d.count; i++) {
+      const uint32_t index = isz == 4 ? be32(ip + 4 * i) : uint32_t(ip[2 * i] << 8 | ip[2 * i + 1]);
+      if (strip && index == restart) continue;
+      first = std::min(first, int64_t(index));
+      last = std::max(last, int64_t(index) + 1);
     }
+    first += d.base_vertex;
+    last += d.base_vertex;
   }
-  if (first < last && last - first <= (1u << 20)) {
-    d.snap_first = first;
-    d.snap_vertices = last - first;
-    for (uint32_t s = 0; s < kMaxStreams; s++) {
-      const auto& sb = d.streams[s];
-      if (!sb.address || !sb.stride || sb.size <= sb.offset) continue;
-      uint64_t lo = uint64_t(first) * sb.stride, hi = std::min<uint64_t>(uint64_t(last) * sb.stride, sb.size - sb.offset);
-      if (lo >= hi) { d.snap_vertices = 0; break; }
-      d.snap_stream[s] = push(mem->TranslatePhysical(sb.address + sb.offset) + lo, uint32_t(hi - lo));
-      d.snap_vertices = std::min<uint32_t>(d.snap_vertices, uint32_t((hi - lo) / sb.stride));
+  if (first < 0 || last <= first || last - first > (1u << 20)) {
+    discard();
+    return;
+  }
+  for (uint32_t s = 0; s < kMaxStreams; s++) {
+    if (!(streams & (1u << s))) continue;
+    const auto& sb = d.streams[s];
+    const uint8_t* source = sb.address ? mem->TranslatePhysical(sb.address) : nullptr;
+    // Clamping the vertex count leaves the copied indices pointing past the shortened stream.
+    if (!source || !sb.stride || sb.offset >= sb.size || uint64_t(last) > (sb.size - sb.offset) / sb.stride) {
+      discard();
+      return;
     }
+    const uint64_t start = uint64_t(first) * sb.stride + sb.offset;
+    d.snap_stream[s] = push(source + start, uint32_t(last - first) * sb.stride);
   }
-  if (!d.snap_vertices) {
-    d.snap_index_size = 0;
-    arena.Shrink(arena.size() - before);
-  }
+  d.snap_first = uint32_t(first);
+  d.snap_vertices = uint32_t(last - first);
 }
 
 // --gtav_native_fence_copy: the renderer records a frame after its Swap, but the command processor
@@ -463,11 +480,12 @@ struct PendingCopy {
   uint32_t draw, fence;
   bool indexed, index32, is_inline;
   int32_t base_vertex;
-  uint32_t start, count, index_address, index_size;
+  uint32_t primitive, start, count, index_address, index_size, declared_streams;
   StreamBinding streams[kMaxStreams];
 };
 struct FenceCopy {
   DrawCommand d;  // snap_* offsets into the frame's g_fence_arenas entry
+  uint32_t declared_streams;
 };
 // One arena per frame for its fence copies, handed to the packet whole (ApplyFenceCopies swaps it
 // in): the copies were vectors of their own, moved into the packet's arena again on the render
@@ -499,7 +517,7 @@ static std::atomic<uint32_t> g_fence_address{0};  // guest physical, where the G
 static constexpr uint32_t kDevFence = 11036;      // next fence value (InsertFence 8380E440)
 static constexpr uint32_t kDevFenceDone = 11024;  // -> where the GPU writes the completed fence
 static struct {
-  uint64_t copies = 0, bytes = 0, waits = 0, wait_timeouts = 0;
+  uint64_t copies = 0, rejected = 0, bytes = 0, waits = 0, wait_timeouts = 0;
   double wait_ms = 0;
 } g_copy_stats;
 
@@ -595,7 +613,9 @@ static void FenceReached(uint32_t value) {
     // Inline draws already own their vertices and indices. Their fences still protect textures.
     if (!p.is_inline) {
       FenceCopy c;
+      c.declared_streams = p.declared_streams;
       c.d.indexed = p.indexed, c.d.index32 = p.index32, c.d.base_vertex = p.base_vertex;
+      c.d.primitive = p.primitive;
       c.d.start = p.start, c.d.count = p.count, c.d.index_address = p.index_address, c.d.index_size = p.index_size;
       std::copy(std::begin(p.streams), std::end(p.streams), c.d.streams);
       auto found = g_fence_arenas.find(p.frame);
@@ -608,11 +628,13 @@ static void FenceReached(uint32_t value) {
       }
       ByteArena& arena = found->second;
       const size_t before = arena.size();
-      SnapshotDrawData(c.d, arena);
+      SnapshotDrawData(c.d, arena, c.declared_streams);
       if (c.d.snap_vertices) {
         g_copy_stats.copies++;
         g_copy_stats.bytes += arena.size() - before;
         g_fence_copies[{p.frame, p.draw}] = std::move(c);
+      } else if (p.declared_streams && p.count) {
+        g_copy_stats.rejected++;
       }
     }
     g_pending_copies.pop_front();
@@ -637,13 +659,18 @@ void ApplyFenceCopies(FramePacket& f) {
        it = g_fence_copies.erase(it)) {
     if (it->first.first != f.index || it->first.second >= f.draws.size()) continue;
     DrawCommand& d = f.draws[it->first.second];
-    const FenceCopy& c = it->second;
-    if (d.snap_vertices) continue;
-    d.snap_first = c.d.snap_first;
-    d.snap_vertices = c.d.snap_vertices;
-    for (uint32_t s = 0; s < kMaxStreams; s++) d.snap_stream[s] = c.d.snap_stream[s] | kFenceBit;
-    d.snap_index = c.d.snap_index | kFenceBit;
-    d.snap_index_size = c.d.snap_index_size;
+    const DrawCommand& copy = it->second.d;
+    if (d.is_inline || d.snap_vertices || d.indexed != copy.indexed || d.index32 != copy.index32 ||
+        d.primitive != copy.primitive || d.base_vertex != copy.base_vertex || d.start != copy.start ||
+        d.count != copy.count || d.index_address != copy.index_address || d.index_size != copy.index_size ||
+        DeclaredStreams(d) != it->second.declared_streams ||
+        std::memcmp(d.streams, copy.streams, sizeof(d.streams)) != 0)
+      continue;
+    d.snap_first = copy.snap_first;
+    d.snap_vertices = copy.snap_vertices;
+    for (uint32_t s = 0; s < kMaxStreams; s++) d.snap_stream[s] = copy.snap_stream[s] | kFenceBit;
+    d.snap_index = copy.snap_index | kFenceBit;
+    d.snap_index_size = copy.snap_index_size;
   }
 }
 
@@ -682,8 +709,8 @@ void FenceCopiesRecorded(uint64_t frame) {
     if (frame % 300 == 0) {
       auto& st = g_copy_stats;
       REXLOG_INFO("[native] fence copies per 300 frames: {} draws ({} KB), GPU waited for the renderer {} times "
-                  "({:.1f} ms, {} timeouts), {} queued; packet arenas grew {} times ({} MB moved)",
-                  st.copies, st.bytes / 1024, st.waits, st.wait_ms, st.wait_timeouts, g_pending_copies.size(),
+                  "({:.1f} ms, {} timeouts), {} queued, {} rejected; packet arenas grew {} times ({} MB moved)",
+                  st.copies, st.bytes / 1024, st.waits, st.wait_ms, st.wait_timeouts, g_pending_copies.size(), st.rejected,
                   g_arena_grows.exchange(0), g_arena_grow_bytes.exchange(0) >> 20);
       st = {};
     }
@@ -814,15 +841,32 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
   }
   for (uint32_t s = 0; s < kStreamCount; s++) {
     if (uint32_t vb = g_bound.streams[s][0]) {
+      auto& stream = d.streams[s];
+      stream.offset = g_bound.streams[s][1];
+      stream.stride = g_bound.streams[s][2];
+      // SetStreamSource writes the offset-adjusted address and remaining size into the GPU
+      // fetch shadow. The resource header describes the current allocation, which can differ
+      // from the allocation latched by the device at bind time.
+      const uint8_t* fetch = dev + d3d::kDevStream0Fetch - 8 * s;
+      const uint32_t address_word = be32(fetch), size_word = be32(fetch + 4);
+      const uint32_t address = address_word & ~3u;
+      const uint32_t bytes = ((size_word >> 2) & 0x00FFFFFF) * 4;
+      constexpr uint32_t kGuestPhysicalBytes = 0x20000000;
+      if ((address_word & 3u) == 3 && address >= stream.offset && address < kGuestPhysicalBytes &&
+          bytes && bytes <= kGuestPhysicalBytes - address) {
+        stream.address = address - stream.offset;
+        stream.size = bytes + stream.offset;
+        stream.endian = size_word & 3;
+        continue;
+      }
+
       const uint8_t* v = Guest(vb);
       // Vertex buffer: its fetch constant (address | type 3, endian | size in dwords).
-      d.streams[s].address = GuestPhysical(be32(v + kResourceHeader) & 0xFFFFFFFC);
+      stream.address = GuestPhysical(be32(v + kResourceHeader) & 0xFFFFFFFC);
       // Fetch constant dword 1: endian in bits 0-1, size in dwords in bits 2-25.
-      uint32_t word1 = be32(v + kResourceHeader + 4);
-      d.streams[s].size = ((word1 >> 2) & 0x00FFFFFF) * 4;
-      d.streams[s].endian = word1 & 3;
-      d.streams[s].offset = g_bound.streams[s][1];
-      d.streams[s].stride = g_bound.streams[s][2];
+      const uint32_t word1 = be32(v + kResourceHeader + 4);
+      stream.size = ((word1 >> 2) & 0x00FFFFFF) * 4;
+      stream.endian = word1 & 3;
     }
   }
   for (int i = 0; i < 4; i++) d.render_targets[i] = be32(dev + d3d::kDevRenderTargets + 4 * i);
@@ -830,11 +874,12 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
   if (REXCVAR_GET(gtav_native_check_draw_data))
     d.data_hash = DrawDataHash(d, [](uint32_t a) { return REX_KERNEL_MEMORY()->TranslatePhysical(a); });
   if (REXCVAR_GET(gtav_native_snapshot_draws)) {
-    if (!d.is_inline) SnapshotDrawData(d, g_packet.arena);
+    if (!d.is_inline) SnapshotDrawData(d, g_packet.arena, DeclaredStreams(d));
   } else if (REXCVAR_GET(gtav_native_fence_copy)) {
     if (uint32_t done = be32(dev + kDevFenceDone)) g_fence_address = GuestPhysical(done);
     PendingCopy p{GuestFrame(), uint32_t(g_packet.draws.size()), be32(dev + kDevFence), d.indexed, d.index32,
-                  d.is_inline, d.base_vertex, d.start, d.count, d.index_address, d.index_size, {}};
+                  d.is_inline, d.base_vertex, d.primitive, d.start, d.count, d.index_address, d.index_size,
+                  DeclaredStreams(d), {}};
     std::copy(std::begin(d.streams), std::end(d.streams), p.streams);
     std::lock_guard lock(g_incoming_mutex);
     g_incoming_copies.push_back(p);
@@ -1132,6 +1177,13 @@ void CopyCommand(FramePacket& dst, const FramePacket& src, const Command& c, uin
       d.ps_consts = blob(d.ps_consts, kAluSize);
       if (d.inline_size) d.inline_vertices = blob(d.inline_vertices, d.inline_size);
       if (d.inline_index_size) d.inline_indices = blob(d.inline_indices, d.inline_index_size);
+      if (d.snap_vertices) {
+        const uint32_t streams = DeclaredStreams(d);
+        for (uint32_t s = 0; s < kMaxStreams; s++)
+          if (streams & (1u << s))
+            d.snap_stream[s] = blob(d.snap_stream[s], d.snap_vertices * d.streams[s].stride);
+        d.snap_index = blob(d.snap_index, d.snap_index_size);
+      }
       dst.commands.push_back({c.kind, uint32_t(dst.draws.size()), pm4});
       dst.draws.push_back(d);
       break;

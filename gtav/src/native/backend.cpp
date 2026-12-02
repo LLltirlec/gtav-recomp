@@ -4158,7 +4158,7 @@ struct Backend::Impl {
       if (!d.indexed) {
         v = int64_t(d.start) + i - snap_first;
       } else {
-        uint32_t at = (first_index + i) * unit;
+        const uint64_t at = (uint64_t(first_index) + i) * unit;
         if (at + unit > index_bytes) {
           rect_src[i] = ~0u;
           continue;
@@ -4567,6 +4567,7 @@ struct Backend::Impl {
     // vertex shaders fetch by an index computed from POSITION.zw (the tile), equal on every corner,
     // so the extrapolated fourth corner fetches the same record.
     const bool rect_cpu = d.primitive == 8 && !rect_gs;
+    const bool indirect = indirect_fetch_shaders.count(d.vs_hash) != 0;
     uint32_t rect_slot[kMaxStreams];
     uint32_t rect_max = 0;
     if (rect_cpu && !RectGather(f, d, &rect_max)) {
@@ -4584,8 +4585,15 @@ struct Backend::Impl {
       uint32_t stride = std::max(sb.stride, 1u);
       uint32_t vertices = (sb.size - sb.offset) / stride;
       uint32_t host_stride = vl.host_stride[s];
-      const bool snapped = d.snap_vertices && !inline_data && !indirect_fetch_shaders.count(d.vs_hash);
+      const bool snapped = d.snap_vertices && !inline_data && !indirect;
       if (snapped) vertices = d.snap_vertices;  // the snapshot starts at vertex snap_first
+      if (!d.indexed && !rect_cpu && !indirect) {
+        const int64_t first = int64_t(d.start) - (snapped ? d.snap_first : 0);
+        if (first < 0 || first + d.count > vertices) {
+          stat_skipped++;
+          return;
+        }
+      }
       if (rect_cpu) vertices = std::min(vertices, rect_max + 1);
       const uint8_t* guest = inline_data ? f.At(d.inline_vertices)
                              : snapped   ? f.At(d.snap_stream[s])
@@ -4633,7 +4641,7 @@ struct Backend::Impl {
     }
     // Vertex shaders that fetch by a computed index read the guest streams as they are (raw,
     // still big-endian): one record per declared element, see vfetchIndirect in shader_common.h.
-    if (indirect_fetch_shaders.count(d.vs_hash)) {
+    if (indirect) {
       uint64_t raw[kMaxStreams] = {};
       uint32_t raw_endian[kMaxStreams] = {};
       bool from_resolve[kMaxStreams] = {};
@@ -4918,7 +4926,7 @@ struct Backend::Impl {
     // Snapshot draws (--gtav_native_snapshot_draws): vertex data starts at vertex snap_first and the
     // index data is the draw's own slice, so both are rebased.
     // (Vertex shaders that fetch by a computed index read the guest streams directly: not rebased.)
-    const uint32_t snap_first = d.snap_vertices && !indirect_fetch_shaders.count(d.vs_hash) ? d.snap_first : 0;
+    const uint32_t snap_first = d.snap_vertices && !indirect ? d.snap_first : 0;
     const uint32_t first_index = d.snap_index_size ? 0 : d.start;
     // Index data: a guest index buffer, or BeginIndexedVertices indices copied into the arena.
     bool inline_indices = d.inline_index_size != 0 || d.snap_index_size != 0;
@@ -4926,6 +4934,11 @@ struct Backend::Impl {
                                 : d.snap_index_size ? f.At(d.snap_index)
                                 : d.index_address   ? mem->TranslatePhysical(d.index_address) : nullptr;
     uint32_t index_bytes = d.inline_index_size ? d.inline_index_size : d.snap_index_size ? d.snap_index_size : d.index_size;
+    const uint32_t index_unit = d.index32 ? 4 : 2;
+    if (d.indexed && !rect_cpu && (!index_data || (uint64_t(first_index) + d.count) * index_unit > index_bytes)) {
+      stat_skipped++;
+      return;
+    }
     if (rect_cpu) {
       list->drawInstanced(uint32_t(rect_src.size() / 3) * 6, 1, 0, 0);
     } else if (d.primitive == 13 || d.primitive == 5) {
@@ -4933,19 +4946,17 @@ struct Backend::Impl {
       // Metal has no fans, MoltenVK draws nothing).
       const bool quad = d.primitive == 13;
       uint32_t tris = quad ? d.count / 4 * 2 : d.count >= 3 ? d.count - 2 : 0;
-      if (!tris || (d.indexed && (!index_data || !index_bytes))) {
+      if (!tris) {
         stat_skipped++;
         return;
       }
       auto a = upload.Allocate(uint64_t(tris) * 3 * 4, 16);
       uint32_t* out = reinterpret_cast<uint32_t*>(a.cpu);
       const uint8_t* guest = d.indexed ? index_data : nullptr;
-      uint32_t unit = d.index32 ? 4 : 2;
       auto index = [&](uint32_t i) -> uint32_t {
         if (!d.indexed) return d.start + i - snap_first;
-        uint32_t at = (first_index + i) * unit;
-        if (at + unit > index_bytes) return 0;
-        return unit == 4 ? be32(guest + at) : uint32_t(guest[at] << 8 | guest[at + 1]);
+        const auto* at = guest + (uint64_t(first_index) + i) * index_unit;
+        return index_unit == 4 ? be32(at) : uint32_t(at[0] << 8 | at[1]);
       };
       if (quad) {
         static constexpr uint32_t kQuad[6] = {0, 1, 2, 0, 2, 3};
@@ -4959,20 +4970,15 @@ struct Backend::Impl {
       BindIndexBuffer(list, view);
       list->drawIndexedInstanced(tris * 3, 1, 0, d.indexed ? d.base_vertex - int32_t(snap_first) : 0, 0);
     } else if (d.indexed) {
-      if (!index_data || !index_bytes) {
-        stat_skipped++;
-        return;
-      }
       const uint8_t* guest = index_data;
-      uint32_t unit = d.index32 ? 4 : 2;
-      auto swap = [&](uint8_t* out, const uint8_t* source) { SwapIndices(out, source, index_bytes, unit); };
+      auto swap = [&](uint8_t* out, const uint8_t* source) { SwapIndices(out, source, index_bytes, index_unit); };
       RenderBufferReference ib_ref;
       if (inline_indices) {  // CPU-written per draw: per-frame upload memory, never cached
         auto a = upload.Allocate(index_bytes, 16);
         ConvertInto(a.cpu, index_bytes, [&](uint8_t* out) { swap(out, guest); });
         ib_ref = RenderBufferReference(a.buffer, a.offset);
       } else {
-        uint64_t key = Hash(&d.index_address, 4, d.index_size ^ (uint64_t(unit) << 40));
+        uint64_t key = Hash(&d.index_address, 4, d.index_size ^ (uint64_t(index_unit) << 40));
         ib_ref = RenderBufferReference(GuestBuffer(key, d.index_address, guest, d.index_size, d.index_size, swap));
       }
       RenderIndexBufferView view(ib_ref, index_bytes, d.index32 ? RenderFormat::R32_UINT : RenderFormat::R16_UINT);
@@ -5737,21 +5743,34 @@ struct Backend::Impl {
       return held.get();
     }
     held_run = 0;
-    if (!held || held_width != front.width || held_height != front.height || held_format != front.format) {
+    if (lost) return nullptr;
+
+    // The movie and the scene can resolve the same guest dimensions at different host scales.
+    // Match the physical extent before copying so both images cover the whole copy region.
+    const uint32_t width = Sz(front.width, front.scale), height = Sz(front.height, front.scale);
+    if (!held || held_width != width || held_height != height || held_format != front.format) {
+      auto texture = device->createTexture(RenderTextureDesc::Texture2D(width, height, 1, front.format));
+      auto view = texture ? texture->createTextureView(RenderTextureViewDesc::Texture2D(front.format)) : nullptr;
+      const uint32_t new_descriptor = view ? AllocDescriptor() : kOverflow;
+      if (new_descriptor < kFirstTextureDescriptor) {
+        held_valid = false;
+        return nullptr;
+      }
       if (held) {
         layouts.erase(held.get());
         dead_textures.push_back(std::move(held));
+        dead_views.push_back(std::move(held_view));
+        pending_free_descriptors.push_back(held_descriptor);
       }
-      held = device->createTexture(
-          RenderTextureDesc::Texture2D(Sz(front.width, front.scale), Sz(front.height, front.scale), 1, front.format));
-      held_view = held->createTextureView(RenderTextureViewDesc::Texture2D(front.format));
-      if (!held_descriptor) held_descriptor = AllocDescriptor();
+      held = std::move(texture);
+      held_view = std::move(view);
+      held_descriptor = new_descriptor;
       texture_set->setTexture(held_descriptor, held.get(), RenderTextureLayout::SHADER_READ, held_view.get());
-      held_width = front.width, held_height = front.height, held_format = front.format;
+      held_width = width, held_height = height, held_format = front.format;
     }
     Transition(list, front.texture.get(), RenderTextureLayout::COPY_SOURCE);
     Transition(list, held.get(), RenderTextureLayout::COPY_DEST);
-    RenderBox box(0, 0, int32_t(Sz(front.width, front.scale)), int32_t(Sz(front.height, front.scale)));
+    RenderBox box(0, 0, int32_t(width), int32_t(height));
     list->copyTextureRegion(RenderTextureCopyLocation::Subresource(held.get()),
                             RenderTextureCopyLocation::Subresource(front.texture.get()), 0, 0, 0, &box);
     Transition(list, held.get(), RenderTextureLayout::SHADER_READ);
