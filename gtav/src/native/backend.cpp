@@ -2167,6 +2167,7 @@ struct Backend::Impl {
 
   // Per-frame stats for the bring-up log.
   uint32_t stat_draws = 0, stat_skipped = 0, stat_pipelines_created = 0, stat_textures = 0, stat_rewritten = 0;
+  uint32_t relocated_draws = 0, unavailable_draws = 0;
   // Draws lost this frame to work still in flight (logged per frame: a candidate for the one-frame
   // black flickers): pipeline still compiling, vertex shader or pixel shader SPIR-V not ready
   // (a missing pixel shader draws depth-only).
@@ -2993,12 +2994,13 @@ struct Backend::Impl {
 
   template <class F>
   const RenderBuffer* GuestBuffer(uint64_t key, uint32_t physical, const uint8_t* guest, uint64_t guest_size,
-                                  uint64_t host_size, const F& convert) {
+                                  uint64_t host_size, const F& convert, bool moved = false) {
     auto& memo = buffer_memo[(key ^ (key >> 29)) & (buffer_memo.size() - 1)];
     if (memo.first != key || !memo.second) memo = {key, &buffers[key]};
     auto& b = *memo.second;
-    if (b.buffer && b.checked_frame == frame) return b.buffer.get();
-    const bool watching = write_watch::Enabled() && !REXCVAR_GET(gtav_native_exact_cache);
+    if (b.buffer && b.checked_frame == frame && !moved) return b.buffer.get();
+    const bool exact = moved || REXCVAR_GET(gtav_native_exact_cache);
+    const bool watching = write_watch::Enabled() && !exact;
     if (b.buffer && watching && b.size == host_size && b.watch.ranges[0] == physical &&
         b.watch.ranges[1] == guest_size && frame - b.full_frame < 64 && b.watch.Clean()) {  // unchanged
       tstats_watched_buffers++;
@@ -3011,7 +3013,7 @@ struct Backend::Impl {
     // watch epoch alone: only a full hash makes the copy current.)
     constexpr uint64_t kSmallBuffer = 64 << 10;
     if (b.buffer && guest_size > kSmallBuffer && b.size == host_size && frame - b.full_frame < 8 &&
-        !REXCVAR_GET(gtav_native_exact_cache) &&
+        !exact &&
         SampledHash(guest, guest_size) == b.sampled) {
       b.checked_frame = frame;
       return b.buffer.get();
@@ -3022,7 +3024,7 @@ struct Backend::Impl {
     }
     uint64_t content;
     const PreHashItem* pre = nullptr;
-    if (prehash_on && b.pre_frame == frame && b.pre_guest == guest && b.pre_size == guest_size)
+    if (!moved && prehash_on && b.pre_frame == frame && b.pre_guest == guest && b.pre_size == guest_size)
       pre = PreHashed(b.pre_index);
     else
       prehash_misses += prehash_on;
@@ -4035,8 +4037,22 @@ struct Backend::Impl {
       for (uint32_t b = 0; b < unit; b++) out[i + b] = in[i + unit - 1 - b];
   }
 
+  void ReplayDraw(RenderCommandList* list, const FramePacket& f, const DrawCommand& d) {
+    if (d.snap_vertices || (!d.geometry.index.sample && !d.geometry.streams))
+      return DrawImpl(list, f, d);
+    DrawCommand replay = d;
+    const auto move = FollowDrawBufferMoves(replay);
+    if (move == DrawBufferMove::kUnavailable) {
+      stat_skipped++;
+      unavailable_draws++;
+      return;
+    }
+    if (move == DrawBufferMove::kRecovered) relocated_draws++;
+    DrawImpl(list, f, replay, move == DrawBufferMove::kRecovered ? &d : nullptr);
+  }
+
   void Draw(RenderCommandList* list, const FramePacket& f, const DrawCommand& d) {
-    if (!take_notes) return DrawImpl(list, f, d, nullptr);
+    if (!take_notes) return ReplayDraw(list, f, d);
     Backend::DrawNote& n = notes.emplace_back();
     n = {d.vs_hash, d.ps_hash, d.render_targets[0], d.depth_stencil, d.streams[0].address, d.streams[0].size,
          d.streams[0].stride, d.indexed ? d.index_address : 0, d.start, d.count, d.primitive, d.base_vertex,
@@ -4055,7 +4071,7 @@ struct Backend::Impl {
     }
     size_t at = notes.size() - 1;
     uint32_t skipped = stat_skipped, uploads = stat_textures, rewritten = stat_rewritten;
-    DrawImpl(list, f, d, nullptr);
+    ReplayDraw(list, f, d);
     auto& m = notes[at];
     m.skipped = stat_skipped != skipped;
     m.uploads = uint8_t(std::min<uint32_t>(stat_textures - uploads, 255));
@@ -4285,7 +4301,8 @@ struct Backend::Impl {
   };
   std::vector<RectElement> rect_elems;  // RectExpand: the elements of the stream being expanded
 
-  void DrawImpl(RenderCommandList* list, const FramePacket& f, const DrawCommand& d, void*) {
+  void DrawImpl(RenderCommandList* list, const FramePacket& f, const DrawCommand& d,
+                const DrawCommand* original = nullptr) {
     prof.Start();
     const uint8_t* r = f.At(d.regs);
     // Did the game rewrite this draw's vertex/index memory since the D3D call? (logged with the
@@ -4634,7 +4651,7 @@ struct Backend::Impl {
       } else {
         ref = RenderBufferReference(
             GuestBuffer(key, sb.address + sb.offset, guest, uint64_t(vertices) * stride,
-                        uint64_t(vertices) * host_stride, convert));
+                        uint64_t(vertices) * host_stride, convert, original && original->streams[s].address != sb.address));
       }
       views[slot_count] = RenderVertexBufferView(ref, uint32_t(vertices) * host_stride);
       slots[slot_count++] = RenderInputSlot(s, host_stride);
@@ -4979,7 +4996,8 @@ struct Backend::Impl {
         ib_ref = RenderBufferReference(a.buffer, a.offset);
       } else {
         uint64_t key = Hash(&d.index_address, 4, d.index_size ^ (uint64_t(index_unit) << 40));
-        ib_ref = RenderBufferReference(GuestBuffer(key, d.index_address, guest, d.index_size, d.index_size, swap));
+        ib_ref = RenderBufferReference(GuestBuffer(key, d.index_address, guest, d.index_size, d.index_size, swap,
+                                                   original && original->index_address != d.index_address));
       }
       RenderIndexBufferView view(ib_ref, index_bytes, d.index32 ? RenderFormat::R32_UINT : RenderFormat::R16_UINT);
       BindIndexBuffer(list, view);
@@ -6116,6 +6134,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   }
   s.grow_list = list;
   s.stat_draws = s.stat_skipped = s.stat_pipelines_created = s.stat_textures = s.stat_rewritten = 0;
+  s.relocated_draws = s.unavailable_draws = 0;
   s.notes.clear();
   s.take_notes = REXCVAR_GET(gtav_native_flicker_catch);
   s.t_shader = s.t_pipeline = s.t_texture = s.t_resolve = 0;
@@ -6270,10 +6289,13 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
     }
   }
   if (s.converter_pool) s.converter_pool->Finish();  // the frame's vertex data is in upload memory
-  const bool lost = s.lost_pipeline || s.lost_vs || s.lost_ps;
-  if (lost)
+  const bool lost = s.lost_pipeline || s.lost_vs || s.lost_ps || s.unavailable_draws;
+  if (s.lost_pipeline || s.lost_vs || s.lost_ps)
     REXLOG_INFO("[native] frame {} lost draws: {} pipelines compiling, {} vertex / {} pixel shaders not ready; first: {}",
                 f.index, s.lost_pipeline, s.lost_vs, s.lost_ps, s.lost_first);
+  if (s.relocated_draws || s.unavailable_draws)
+    REXLOG_INFO("[native] frame {} moved geometry: {} draws recovered, {} without a verified copy",
+                f.index, s.relocated_draws, s.unavailable_draws);
   s.lost_pipeline = s.lost_vs = s.lost_ps = 0;
   s.pipeline_wait_ms = 0;
   s.lost_first.clear();

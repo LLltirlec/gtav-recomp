@@ -66,6 +66,13 @@ REXCVAR_DECLARE(std::string, gtav_native);
 REXCVAR_DEFINE_BOOL(gtav_native_snapshot_draws, false, "GTAV",
                     "Copy every draw's vertex and index data at the D3D call instead of reading guest "
                     "memory when the frame is recorded");
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+constexpr bool kFollowBufferMovesDefault = true;
+#else
+constexpr bool kFollowBufferMovesDefault = false;
+#endif
+REXCVAR_DEFINE_BOOL(gtav_native_follow_buffer_moves, kFollowBufferMovesDefault, "GTAV",
+                    "Follow verified relocations of indexed mesh buffers between capture and rendering");
 REXCVAR_DEFINE_INT32(gtav_native_fence_lag, 0, "GTAV",
                      "Kicks the game's GPU fence is held back (the real GPU runs behind the CPU; released "
                      "when the command processor idles and at every swap)");
@@ -118,6 +125,8 @@ constexpr uint32_t kStreamCount = kMaxStreams;
 struct BoundState {
   uint32_t index_buffer = 0, vertex_shader = 0, pixel_shader = 0;
   uint32_t streams[kStreamCount][3] = {};  // vertex buffer object, offset, stride
+  GeometrySource stream_resource[kStreamCount];
+  uint32_t stream_base[kStreamCount] = {};  // virtual address at SetStreamSource
 };
 BoundState g_bound;  // the game renders from one thread; revisit if that changes
 
@@ -185,6 +194,12 @@ void ProbeDraw(const char* kind, uint32_t device) {
 // Guest D3D resources: a 24-byte header (Common, RefCount, Fence, ReadFence, Identifier,
 // BaseFlush), then the type-specific part.
 constexpr uint32_t kResourceHeader = 24;
+// Resource kind and index format/endian. The resource's fence and other mutable flags can change.
+constexpr uint32_t kGeometryCommonMask = 0xC000000F;
+
+GeometrySource GeometryResource(uint32_t object, const uint8_t* header) {
+  return {0, object, be32(header) & kGeometryCommonMask, be32(header + 16), be32(header + kResourceHeader + 4)};
+}
 
 }  // namespace
 
@@ -195,6 +210,12 @@ void OnSetStreamSource(uint32_t, uint32_t stream, uint32_t vb, uint32_t offset, 
     g_bound.streams[stream][0] = vb;
     g_bound.streams[stream][1] = offset;
     g_bound.streams[stream][2] = stride;
+    g_bound.stream_resource[stream] = {};
+    if (vb && REXCVAR_GET(gtav_native_follow_buffer_moves)) {
+      const uint8_t* header = Guest(vb);
+      g_bound.stream_resource[stream] = GeometryResource(vb, header);
+      g_bound.stream_base[stream] = be32(header + kResourceHeader) & ~3u;
+    }
   }
 }
 
@@ -412,6 +433,88 @@ static uint32_t DeclaredStreams(const DrawCommand& d) {
   return mask;
 }
 
+static constexpr uint32_t kGuestPhysicalBytes = 0x20000000;
+
+static uint64_t SampleGeometry(uint32_t address, uint32_t size, bool check_readable = false) {
+  if (!address || address >= kGuestPhysicalBytes || !size || size > kGuestPhysicalBytes - address) return 0;
+  const uint8_t* src = REX_KERNEL_MEMORY()->TranslatePhysical(address);
+  if (!src) return 0;
+  const uint32_t width = std::min(size, 16u);
+  const uint32_t windows = std::min(16u, (size + width - 1) / width);
+  uint8_t sample[16 * 16];
+  for (uint32_t i = 0; i < windows; i++) {
+    const uint32_t offset = windows == 1 ? 0 : uint32_t(uint64_t(size - width) * i / (windows - 1));
+    if (check_readable) {
+      if (!SafeReadMemory(sample + i * width, src + offset, width)) return 0;
+    } else {
+      std::memcpy(sample + i * width, src + offset, width);
+    }
+  }
+  return XXH64(sample, windows * width, size) | 1;
+}
+
+static void CaptureDrawGeometry(DrawCommand& d) {
+  const uint32_t width = d.index32 ? 4 : 2;
+  if (!d.count || !d.index_address || d.index_address >= kGuestPhysicalBytes ||
+      d.index_size > kGuestPhysicalBytes - d.index_address || (uint64_t(d.start) + d.count) * width > d.index_size)
+    return;
+  d.geometry.index.sample = SampleGeometry(d.index_address + d.start * width, d.count * width);
+  const uint32_t streams = DeclaredStreams(d);
+  for (uint32_t s = 0; s < kMaxStreams; s++) {
+    if (!(streams & (1u << s))) continue;
+    const auto& binding = d.streams[s];
+    const auto& resource = g_bound.stream_resource[s];
+    if (!resource.resource || !binding.stride || binding.offset >= binding.size || !binding.address ||
+        binding.address >= kGuestPhysicalBytes || binding.size > kGuestPhysicalBytes - binding.address ||
+        GuestPhysical(g_bound.stream_base[s]) != binding.address)
+      continue;
+    const uint32_t size = (binding.size - binding.offset) / binding.stride * binding.stride;
+    if (const uint64_t sample = SampleGeometry(binding.address + binding.offset, size)) {
+      d.geometry.vertex[s] = resource;
+      d.geometry.vertex[s].sample = sample;
+      d.geometry.streams |= 1u << s;
+    }
+  }
+}
+
+// Content changes at an unchanged binding are normal for geometry that the game fills late.
+// Only intervene when that binding changed and the same resource now points elsewhere.
+static DrawBufferMove FollowGeometrySource(const GeometrySource& source, uint32_t& address, uint32_t offset,
+                                           uint32_t size, uint32_t allocation_size, bool vertex) {
+  if (!source.sample || SampleGeometry(address + offset, size) == source.sample) return DrawBufferMove::kUnchanged;
+  uint8_t header[kResourceHeader + 8];
+  if (!SafeReadMemory(header, Guest(source.resource), sizeof(header)) ||
+      (be32(header) & kGeometryCommonMask) != source.common || be32(header + 16) != source.identifier ||
+      be32(header + kResourceHeader + 4) != source.layout)
+    return DrawBufferMove::kUnchanged;
+  const uint32_t raw_address = be32(header + kResourceHeader);
+  if (!raw_address) return DrawBufferMove::kUnavailable;
+  const uint32_t moved = GuestPhysical(vertex ? raw_address & ~3u : raw_address);
+  if (moved == address) return DrawBufferMove::kUnchanged;
+  if (!moved || moved >= kGuestPhysicalBytes || allocation_size > kGuestPhysicalBytes - moved ||
+      SampleGeometry(moved + offset, size, true) != source.sample)
+    return DrawBufferMove::kUnavailable;
+  address = moved;
+  return DrawBufferMove::kRecovered;
+}
+
+DrawBufferMove FollowDrawBufferMoves(DrawCommand& d) {
+  const uint32_t width = d.index32 ? 4 : 2;
+  auto result =
+      FollowGeometrySource(d.geometry.index, d.index_address, d.start * width, d.count * width, d.index_size, false);
+  if (result == DrawBufferMove::kUnavailable) return result;
+  for (uint32_t s = 0; s < kMaxStreams; s++) {
+    if (!(d.geometry.streams & (1u << s))) continue;
+    auto& binding = d.streams[s];
+    const uint32_t size = (binding.size - binding.offset) / binding.stride * binding.stride;
+    const auto stream =
+        FollowGeometrySource(d.geometry.vertex[s], binding.address, binding.offset, size, binding.size, true);
+    if (stream == DrawBufferMove::kUnavailable) return stream;
+    if (stream == DrawBufferMove::kRecovered) result = stream;
+  }
+  return result;
+}
+
 // Copies the index slice and every vertex it references into the same arena.
 static void SnapshotDrawData(DrawCommand& d, ByteArena& arena, uint32_t streams) {
   if (!streams || !d.count) return;
@@ -482,6 +585,7 @@ struct PendingCopy {
   int32_t base_vertex;
   uint32_t primitive, start, count, index_address, index_size, declared_streams;
   StreamBinding streams[kMaxStreams];
+  DrawGeometrySources geometry;
 };
 struct FenceCopy {
   DrawCommand d;  // snap_* offsets into the frame's g_fence_arenas entry
@@ -517,7 +621,7 @@ static std::atomic<uint32_t> g_fence_address{0};  // guest physical, where the G
 static constexpr uint32_t kDevFence = 11036;      // next fence value (InsertFence 8380E440)
 static constexpr uint32_t kDevFenceDone = 11024;  // -> where the GPU writes the completed fence
 static struct {
-  uint64_t copies = 0, rejected = 0, bytes = 0, waits = 0, wait_timeouts = 0;
+  uint64_t copies = 0, rejected = 0, relocated = 0, bytes = 0, waits = 0, wait_timeouts = 0;
   double wait_ms = 0;
 } g_copy_stats;
 
@@ -618,6 +722,7 @@ static void FenceReached(uint32_t value) {
       c.d.primitive = p.primitive;
       c.d.start = p.start, c.d.count = p.count, c.d.index_address = p.index_address, c.d.index_size = p.index_size;
       std::copy(std::begin(p.streams), std::end(p.streams), c.d.streams);
+      c.d.geometry = p.geometry;
       auto found = g_fence_arenas.find(p.frame);
       if (found == g_fence_arenas.end()) {
         found = g_fence_arenas.emplace(p.frame, ByteArena{}).first;
@@ -628,9 +733,14 @@ static void FenceReached(uint32_t value) {
       }
       ByteArena& arena = found->second;
       const size_t before = arena.size();
-      SnapshotDrawData(c.d, arena, c.declared_streams);
+      const auto move = FollowDrawBufferMoves(c.d);
+      if (move != DrawBufferMove::kUnavailable) SnapshotDrawData(c.d, arena, c.declared_streams);
+      // ApplyFenceCopies matches the command the game issued, even when we copied moved data.
+      c.d.index_address = p.index_address;
+      std::copy(std::begin(p.streams), std::end(p.streams), c.d.streams);
       if (c.d.snap_vertices) {
         g_copy_stats.copies++;
+        if (move == DrawBufferMove::kRecovered) g_copy_stats.relocated++;
         g_copy_stats.bytes += arena.size() - before;
         g_fence_copies[{p.frame, p.draw}] = std::move(c);
       } else if (p.declared_streams && p.count) {
@@ -708,9 +818,10 @@ void FenceCopiesRecorded(uint64_t frame) {
 #endif
     if (frame % 300 == 0) {
       auto& st = g_copy_stats;
-      REXLOG_INFO("[native] fence copies per 300 frames: {} draws ({} KB), GPU waited for the renderer {} times "
+      REXLOG_INFO("[native] fence copies per 300 frames: {} draws ({} KB, {} relocated), GPU waited for the renderer {} times "
                   "({:.1f} ms, {} timeouts), {} queued, {} rejected; packet arenas grew {} times ({} MB moved)",
-                  st.copies, st.bytes / 1024, st.waits, st.wait_ms, st.wait_timeouts, g_pending_copies.size(), st.rejected,
+                  st.copies, st.bytes / 1024, st.relocated, st.waits, st.wait_ms, st.wait_timeouts,
+                  g_pending_copies.size(), st.rejected,
                   g_arena_grows.exchange(0), g_arena_grow_bytes.exchange(0) >> 20);
       st = {};
     }
@@ -735,6 +846,9 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
   }
   const uint8_t* dev = Guest(device);
   DrawCommand d;
+  const bool snapshot_draw = REXCVAR_GET(gtav_native_snapshot_draws);
+  const bool follow_moves = !snapshot_draw && indexed && !is_inline && primitive == 4 &&
+                            REXCVAR_GET(gtav_native_follow_buffer_moves);
   d.indexed = indexed;
   d.is_inline = is_inline;
   d.primitive = primitive;
@@ -829,6 +943,7 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
     d.index32 = (be32(ib) & d3d::kIndexBuffer32Flag) != 0;
     d.index_address = GuestPhysical(be32(ib + kResourceHeader));
     d.index_size = be32(ib + kResourceHeader + 4);
+    if (follow_moves) d.geometry.index = GeometryResource(index_buffer, ib);
   }
   if (uint32_t decl = be32(dev + d3d::kDevVertexDeclaration)) {
     const uint8_t* p = Guest(decl);
@@ -851,7 +966,6 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
       const uint32_t address_word = be32(fetch), size_word = be32(fetch + 4);
       const uint32_t address = address_word & ~3u;
       const uint32_t bytes = ((size_word >> 2) & 0x00FFFFFF) * 4;
-      constexpr uint32_t kGuestPhysicalBytes = 0x20000000;
       if ((address_word & 3u) == 3 && address >= stream.offset && address < kGuestPhysicalBytes &&
           bytes && bytes <= kGuestPhysicalBytes - address) {
         stream.address = address - stream.offset;
@@ -873,13 +987,14 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
   d.depth_stencil = be32(dev + d3d::kDevDepthStencil);
   if (REXCVAR_GET(gtav_native_check_draw_data))
     d.data_hash = DrawDataHash(d, [](uint32_t a) { return REX_KERNEL_MEMORY()->TranslatePhysical(a); });
-  if (REXCVAR_GET(gtav_native_snapshot_draws)) {
+  if (follow_moves) CaptureDrawGeometry(d);
+  if (snapshot_draw) {
     if (!d.is_inline) SnapshotDrawData(d, g_packet.arena, DeclaredStreams(d));
   } else if (REXCVAR_GET(gtav_native_fence_copy)) {
     if (uint32_t done = be32(dev + kDevFenceDone)) g_fence_address = GuestPhysical(done);
     PendingCopy p{GuestFrame(), uint32_t(g_packet.draws.size()), be32(dev + kDevFence), d.indexed, d.index32,
                   d.is_inline, d.base_vertex, d.primitive, d.start, d.count, d.index_address, d.index_size,
-                  DeclaredStreams(d), {}};
+                  DeclaredStreams(d), {}, d.geometry};
     std::copy(std::begin(d.streams), std::end(d.streams), p.streams);
     std::lock_guard lock(g_incoming_mutex);
     g_incoming_copies.push_back(p);
@@ -1171,6 +1286,7 @@ void CopyCommand(FramePacket& dst, const FramePacket& src, const Command& c, uin
   switch (c.kind) {
     case CommandKind::kDraw: {
       DrawCommand d = src.draws[c.index];
+      d.geometry = {};  // the recorded buffer can repeat after the original capture has expired
       d.regs = blob(d.regs, kRegShadowSize);
       d.fetch = blob(d.fetch, kFetchSize);
       d.vs_consts = blob(d.vs_consts, kAluSize);

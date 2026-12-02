@@ -37,6 +37,17 @@ struct StreamBinding {
   uint32_t endian = 0;   // fetch constant endian mode (xenos::Endian)
 };
 
+struct GeometrySource {
+  uint64_t sample = 0;  // sampled from the captured binding, zero if unavailable
+  uint32_t resource = 0;
+  uint32_t common = 0, identifier = 0, layout = 0;
+};
+
+struct DrawGeometrySources {
+  GeometrySource index, vertex[kMaxStreams];
+  uint32_t streams = 0;
+};
+
 enum class CommandKind : uint8_t { kDraw, kClear, kResolve, kQuery };
 
 struct ConstantUse;  // shaders.h
@@ -66,6 +77,7 @@ struct DrawCommand {
   StreamBinding streams[kMaxStreams];
   uint32_t render_targets[4] = {}, depth_stencil = 0;  // guest surface objects
   uint64_t data_hash = 0;  // sampled hash of the vertex/index data at capture (DrawDataHash)
+  DrawGeometrySources geometry;
   // --gtav_native_snapshot_draws: the vertices the draw reaches and its index slice, copied into the
   // arena at the D3D call (snap_index holds indices [start, start + count)).
   uint32_t snap_first = 0, snap_vertices = 0;  // vertices [snap_first, snap_first + snap_vertices)
