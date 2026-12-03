@@ -48,6 +48,11 @@ struct DrawGeometrySources {
   uint32_t streams = 0;
 };
 
+struct TextureSource {
+  uint64_t identity = 0, sample = 0;
+  uint32_t object = 0;
+};
+
 enum class CommandKind : uint8_t { kDraw, kClear, kResolve, kQuery };
 
 struct ConstantUse;  // shaders.h
@@ -67,6 +72,7 @@ struct DrawCommand {
   uint64_t vs_hash = 0, ps_hash = 0;
   uint64_t ps_ucode_hash = 0;  // Xenia's key, for comparisons with the emulator
   uint32_t regs = 0, fetch = 0, vs_consts = 0, ps_consts = 0;  // arena offsets
+  uint32_t texture_sources = 0;  // arena offset of 32 source indices (1-based), or no tracked textures
   // Float constant registers the shaders read: only these are copied (blocks are kAluSize, the rest
   // undefined).
   uint16_t vs_const_count = 256, ps_const_count = 256;
@@ -205,6 +211,7 @@ struct FramePacket {
   std::vector<ClearCommand> clears;
   std::vector<ResolveCommand> resolves;
   std::vector<QueryCommand> queries;
+  std::vector<TextureSource> texture_sources;
   ByteArena arena;
   // Draw data the command processor copied at GPU fences (capture.cpp ApplyFenceCopies): handed
   // over whole, addressed with kFenceBit set in the offset.
@@ -225,6 +232,7 @@ struct FramePacket {
     clears.clear();
     resolves.clear();
     queries.clear();
+    texture_sources.clear();
     arena.clear();
     fence_arena.clear();
     front_buffer = 0;

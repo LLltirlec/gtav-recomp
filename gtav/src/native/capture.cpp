@@ -12,6 +12,7 @@
 #include "paths.h"
 #include "renderer.h"
 #include "shaders.h"
+#include "textures.h"
 #include "xenos_regs.h"
 
 #include <unordered_map>
@@ -67,12 +68,14 @@ REXCVAR_DEFINE_BOOL(gtav_native_snapshot_draws, false, "GTAV",
                     "Copy every draw's vertex and index data at the D3D call instead of reading guest "
                     "memory when the frame is recorded");
 #if defined(__APPLE__) && !TARGET_OS_IPHONE
-constexpr bool kFollowBufferMovesDefault = true;
+constexpr bool kFollowResourceMovesDefault = true;
 #else
-constexpr bool kFollowBufferMovesDefault = false;
+constexpr bool kFollowResourceMovesDefault = false;
 #endif
-REXCVAR_DEFINE_BOOL(gtav_native_follow_buffer_moves, kFollowBufferMovesDefault, "GTAV",
+REXCVAR_DEFINE_BOOL(gtav_native_follow_buffer_moves, kFollowResourceMovesDefault, "GTAV",
                     "Follow verified relocations of indexed mesh buffers between capture and rendering");
+REXCVAR_DEFINE_BOOL(gtav_native_follow_texture_moves, kFollowResourceMovesDefault, "GTAV",
+                    "Follow verified relocations of streamed 2D textures between capture and rendering");
 REXCVAR_DEFINE_INT32(gtav_native_fence_lag, 0, "GTAV",
                      "Kicks the game's GPU fence is held back (the real GPU runs behind the CPU; released "
                      "when the command processor idles and at every swap)");
@@ -154,6 +157,15 @@ void FlushInlineConstants() {
   c.pending_ptr = 0;
 }
 FramePacket g_packet;
+struct CapturedTexture {
+  uint32_t words[6] = {};
+  uint32_t source = 0;
+};
+// Reuse a source within a frame when the same object and fetch words are bound again.
+std::unordered_map<uint32_t, CapturedTexture> g_texture_capture;
+uint32_t g_texture_objects[d3d::kDevTextureCount] = {};
+uint32_t g_texture_fetch = 0, g_texture_bindings = 0;
+bool g_texture_bindings_valid = false;
 std::atomic<uint64_t> g_frame{0};
 struct Collapse {
   bool frame_bad = false, frame_good = false, requested = false;
@@ -194,11 +206,11 @@ void ProbeDraw(const char* kind, uint32_t device) {
 // Guest D3D resources: a 24-byte header (Common, RefCount, Fence, ReadFence, Identifier,
 // BaseFlush), then the type-specific part.
 constexpr uint32_t kResourceHeader = 24;
-// Resource kind and index format/endian. The resource's fence and other mutable flags can change.
-constexpr uint32_t kGeometryCommonMask = 0xC000000F;
+// Resource kind and buffer format/endian. Fence and other mutable flags can change.
+constexpr uint32_t kResourceCommonMask = 0xC000000F;
 
 GeometrySource GeometryResource(uint32_t object, const uint8_t* header) {
-  return {0, object, be32(header) & kGeometryCommonMask, be32(header + 16), be32(header + kResourceHeader + 4)};
+  return {0, object, be32(header) & kResourceCommonMask, be32(header + 16), be32(header + kResourceHeader + 4)};
 }
 
 }  // namespace
@@ -453,6 +465,110 @@ static uint64_t SampleGeometry(uint32_t address, uint32_t size, bool check_reada
   return XXH64(sample, windows * width, size) | 1;
 }
 
+// SetTexture mirrors a texture object's six fetch words at +28 to the device shadow. It folds
+// the Xbox virtual page addresses into physical ones and preserves per-slot sampler overrides.
+static constexpr uint32_t kTextureFetchOffset = kResourceHeader + 4;
+static constexpr uint32_t kTextureAddressMask = 0xFFFFF000;
+static constexpr uint32_t kTextureHeaderSize = kTextureFetchOffset + 24;
+
+static uint32_t TextureAddress(uint32_t word) {
+  const uint32_t address = word & kTextureAddressMask;
+  if (!address) return 0;
+  const uint32_t physical = GuestPhysical(address) & kTextureAddressMask;
+  return physical < kGuestPhysicalBytes ? physical : 0;
+}
+
+static uint64_t TextureIdentity(const uint8_t* header) {
+  const uint8_t* fetch = header + kTextureFetchOffset;
+  const uint32_t fields[] = {be32(header) & kResourceCommonMask, be32(header + 16), be32(fetch),
+                             be32(fetch + 4) & ~kTextureAddressMask, be32(fetch + 8), be32(fetch + 12),
+                             be32(fetch + 16), be32(fetch + 20) & ~kTextureAddressMask};
+  return XXH64(fields, sizeof(fields), 0);
+}
+
+static uint64_t SampleTextureStorage(const uint32_t words[6], bool check_readable) {
+  uint32_t ranges[4] = {};
+  if (!GuestTextureRanges(words, ranges)) return 0;
+  uint64_t samples[] = {SampleGeometry(ranges[0], ranges[1], check_readable), 0};
+  if (!samples[0]) return 0;
+  if (ranges[3]) {
+    samples[1] = SampleGeometry(ranges[2], ranges[3], check_readable);
+    if (!samples[1]) return 0;
+  }
+  return XXH64(samples, sizeof(samples), 0) | 1;
+}
+
+static uint32_t CaptureTextureSources(const uint8_t* dev, uint32_t fetch_offset) {
+  const uint8_t* objects = dev + d3d::kDevTextures;
+  if (g_texture_bindings_valid && g_texture_fetch == fetch_offset &&
+      std::memcmp(objects, g_texture_objects, sizeof(g_texture_objects)) == 0)
+    return g_texture_bindings;
+
+  std::memcpy(g_texture_objects, objects, sizeof(g_texture_objects));
+  g_texture_fetch = fetch_offset;
+  g_texture_bindings_valid = true;
+  uint32_t sources[kFetchSize / 24] = {};
+  bool tracked = false;
+  const uint8_t* fetch = g_packet.At(fetch_offset);
+  for (uint32_t slot = 0; slot < d3d::kDevTextureCount; ++slot) {
+    const uint32_t object = be32(objects + slot * 4);
+    if (!object) continue;
+    uint32_t words[6];
+    for (uint32_t i = 0; i < 6; ++i) words[i] = be32(fetch + slot * 24 + i * 4);
+    const uint32_t base = FetchBaseAddress(words);
+    // The guest-memory decoder needs a non-stacked 2D texture with its base level present.
+    if (!base || ((words[5] >> 9) & 3) != 1 || (words[1] & (1u << 10)) || (words[4] & 0x3C))
+      continue;
+
+    auto& entry = g_texture_capture[object];
+    if (std::memcmp(words, entry.words, sizeof(words)) != 0) {
+      std::memcpy(entry.words, words, sizeof(words));
+      entry.source = 0;
+      uint8_t header[kTextureHeaderSize];
+      if (!SafeReadMemory(header, Guest(object), sizeof(header))) continue;
+      const uint8_t* binding = header + kTextureFetchOffset;
+      const uint32_t base_word = be32(binding + 4);
+      if (TextureAddress(base_word) != base || ((base_word ^ words[1]) & 0x7FF) ||
+          be32(binding + 8) != words[2] ||
+          TextureAddress(be32(binding + 20)) != (words[5] & kTextureAddressMask))
+        continue;
+      const uint64_t sample = SampleTextureStorage(words, false);
+      if (!sample) continue;
+      g_packet.texture_sources.push_back({TextureIdentity(header), sample, object});
+      entry.source = uint32_t(g_packet.texture_sources.size());
+    }
+    sources[slot] = entry.source;
+    tracked |= entry.source != 0;
+  }
+  g_texture_bindings = tracked ? g_packet.Push(sources, sizeof(sources)) : 0;
+  return g_texture_bindings;
+}
+
+bool MatchesTextureStorage(const TextureSource& source, const uint32_t words[6]) {
+  return SampleTextureStorage(words, true) == source.sample;
+}
+
+TextureMove FollowTextureMove(const TextureSource& source, uint32_t words[6]) {
+  uint8_t header[kTextureHeaderSize];
+  if (!SafeReadMemory(header, Guest(source.object), sizeof(header)) || TextureIdentity(header) != source.identity)
+    return MatchesTextureStorage(source, words) ? TextureMove::kUnchanged : TextureMove::kUnavailable;
+
+  const uint32_t base = TextureAddress(be32(header + kTextureFetchOffset + 4));
+  const uint32_t mip = TextureAddress(be32(header + kTextureFetchOffset + 20));
+  if (base == (words[1] & kTextureAddressMask) && mip == (words[5] & kTextureAddressMask))
+    return TextureMove::kUnchanged;
+
+  uint32_t moved[6];
+  std::memcpy(moved, words, sizeof(moved));
+  moved[1] = (moved[1] & ~kTextureAddressMask) | base;
+  moved[5] = (moved[5] & ~kTextureAddressMask) | mip;
+  if (base && (mip || !(words[5] & kTextureAddressMask)) && MatchesTextureStorage(source, moved)) {
+    std::memcpy(words, moved, sizeof(moved));
+    return TextureMove::kRecovered;
+  }
+  return MatchesTextureStorage(source, words) ? TextureMove::kUnchanged : TextureMove::kUnavailable;
+}
+
 static void CaptureDrawGeometry(DrawCommand& d) {
   const uint32_t width = d.index32 ? 4 : 2;
   if (!d.count || !d.index_address || d.index_address >= kGuestPhysicalBytes ||
@@ -484,7 +600,7 @@ static DrawBufferMove FollowGeometrySource(const GeometrySource& source, uint32_
   if (!source.sample || SampleGeometry(address + offset, size) == source.sample) return DrawBufferMove::kUnchanged;
   uint8_t header[kResourceHeader + 8];
   if (!SafeReadMemory(header, Guest(source.resource), sizeof(header)) ||
-      (be32(header) & kGeometryCommonMask) != source.common || be32(header + 16) != source.identifier ||
+      (be32(header) & kResourceCommonMask) != source.common || be32(header + 16) != source.identifier ||
       be32(header + kResourceHeader + 4) != source.layout)
     return DrawBufferMove::kUnchanged;
   const uint32_t raw_address = be32(header + kResourceHeader);
@@ -847,8 +963,8 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
   const uint8_t* dev = Guest(device);
   DrawCommand d;
   const bool snapshot_draw = REXCVAR_GET(gtav_native_snapshot_draws);
-  const bool follow_moves = !snapshot_draw && indexed && !is_inline && primitive == 4 &&
-                            REXCVAR_GET(gtav_native_follow_buffer_moves);
+  const bool streamed_mesh = indexed && !is_inline && primitive == 4;
+  const bool follow_moves = !snapshot_draw && streamed_mesh && REXCVAR_GET(gtav_native_follow_buffer_moves);
   d.indexed = indexed;
   d.is_inline = is_inline;
   d.primitive = primitive;
@@ -889,6 +1005,8 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
     return g_packet.Push(src, size);
   };
   d.fetch = push_or_share(dev + d3d::kDevFetchConstants, kFetchSize, prev ? &prev->fetch : nullptr, 0);
+  if (streamed_mesh && REXCVAR_GET(gtav_native_follow_texture_moves))
+    d.texture_sources = CaptureTextureSources(dev, d.fetch);
   FlushInlineConstants();
   // Constants the D3D shadow does not hold yet (written by inline PM4 packets) are patched in.
   auto push_constants = [&](uint32_t bank, const uint8_t* shadow, const ConstantUse& use, const uint32_t* previous) {
@@ -1287,6 +1405,7 @@ void CopyCommand(FramePacket& dst, const FramePacket& src, const Command& c, uin
     case CommandKind::kDraw: {
       DrawCommand d = src.draws[c.index];
       d.geometry = {};  // the recorded buffer can repeat after the original capture has expired
+      d.texture_sources = 0;
       d.regs = blob(d.regs, kRegShadowSize);
       d.fetch = blob(d.fetch, kFetchSize);
       d.vs_consts = blob(d.vs_consts, kAluSize);
@@ -1434,6 +1553,8 @@ void OnCaptureSwap(uint32_t front_buffer) {
   }
   Submit(std::move(g_packet));
   g_packet = TakeSpare();
+  g_texture_capture.clear();
+  g_texture_bindings_valid = false;
 }
 
 uint64_t GuestFrame() { return g_frame.load(std::memory_order_relaxed); }

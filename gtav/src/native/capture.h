@@ -54,9 +54,13 @@ void OnCaptureSwap(uint32_t front_buffer);
 uint64_t GuestFrame();
 struct FramePacket;
 struct DrawCommand;
+struct TextureSource;
 enum class DrawBufferMove { kUnchanged, kRecovered, kUnavailable };
 // If the original allocation was recycled, use the moved resource only if its data still matches.
 DrawBufferMove FollowDrawBufferMoves(DrawCommand& draw);
+enum class TextureMove { kUnchanged, kRecovered, kUnavailable };
+TextureMove FollowTextureMove(const TextureSource& source, uint32_t words[6]);
+bool MatchesTextureStorage(const TextureSource& source, const uint32_t words[6]);
 // Render thread, before recording frame f: moves the fence-time copies of its draws into it.
 void ApplyFenceCopies(FramePacket& f);
 // Render thread, after recording frame `frame` (its guest memory has been read).

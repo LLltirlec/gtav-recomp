@@ -195,6 +195,9 @@ REXCVAR_DEFINE_BOOL(gtav_native_skip_depth_restore, true, "GTAV",
                     "depth targets keep their contents)");
 #if GTAV_MOBILE
 #define GTAV_DRAW_CLEARS_DEFAULT false  // vkCmdClearAttachments can become a load op (gtav_native_load_clears)
+#elif defined(__APPLE__)
+// Shader-based colour clears can produce blue noise during black fades on MoltenVK.
+#define GTAV_DRAW_CLEARS_DEFAULT false
 #else
 #define GTAV_DRAW_CLEARS_DEFAULT true
 #endif
@@ -2168,6 +2171,14 @@ struct Backend::Impl {
   // Per-frame stats for the bring-up log.
   uint32_t stat_draws = 0, stat_skipped = 0, stat_pipelines_created = 0, stat_textures = 0, stat_rewritten = 0;
   uint32_t relocated_draws = 0, unavailable_draws = 0;
+  uint32_t relocated_textures = 0, unavailable_textures = 0;
+  static constexpr uint32_t kUnavailableTexture = ~0u;
+  struct ReplayedTextureSource {
+    TextureMove move = TextureMove::kUnchanged;
+    uint32_t base_word = 0, mip_word = 0;
+    bool checked = false;
+  };
+  std::vector<ReplayedTextureSource> texture_sources;
   // Draws lost this frame to work still in flight (logged per frame: a candidate for the one-frame
   // black flickers): pipeline still compiling, vertex shader or pixel shader SPIR-V not ready
   // (a missing pixel shader draws depth-only).
@@ -3139,7 +3150,8 @@ struct Backend::Impl {
 #endif
   }
 
-  uint32_t TextureDescriptor(RenderCommandList* list, const uint32_t words[6], uint32_t* dimension) {
+  uint32_t TextureDescriptor(RenderCommandList* list, const uint32_t words[6], uint32_t* dimension,
+                             const FramePacket& packet, uint32_t source) {
     uint32_t base = FetchBaseAddress(words);
     *dimension = 0;
     if (!base) return kNull2D;
@@ -3190,28 +3202,54 @@ struct Backend::Impl {
         return r->descriptor;
       }
     }
+    // Resolved images are owned by the renderer. Only a fetch that reads guest memory can see
+    // streamed texture bytes recycled at the original address.
+    uint32_t relocated[6];
+    bool check_relocated = false;
+    if (source) {
+      auto& replay = texture_sources[source - 1];
+      std::memcpy(relocated, words, sizeof(relocated));
+      if (!replay.checked) {
+        replay.move = FollowTextureMove(packet.texture_sources[source - 1], relocated);
+        replay.base_word = relocated[1];
+        replay.mip_word = relocated[5];
+        replay.checked = true;
+        check_relocated = replay.move == TextureMove::kRecovered;
+        unavailable_textures += replay.move == TextureMove::kUnavailable;
+      }
+      if (replay.move == TextureMove::kUnavailable) return kUnavailableTexture;
+      if (replay.move == TextureMove::kRecovered) {
+        relocated[1] = replay.base_word;
+        relocated[5] = replay.mip_word;
+        words = relocated;
+        base = FetchBaseAddress(words);
+      }
+    }
+    // On the first use of a relocated allocation, an earlier cache check at the new address may
+    // have seen its previous contents. Recheck it even if this frame already used the address.
     uint64_t key = Hash(words, 24);
     auto& t = textures[key];
     t.used_frame = frame;
     tprof.lookups++;
-    if (t.failed) return dim == 2 ? kNull3D : kNull2D;
+    if (t.failed && !check_relocated) return dim == 2 ? kNull3D : kNull2D;
     // Guest memory changes under a cached texture, and the emulator's write watches see every
     // change: the CPU rewrites some textures in place (vehicle damage maps, 128x128 32_FLOAT), and
     // streaming recycles same-size slots, so another texture arrives at the same address with the
     // same fetch constant. Every frame: textures up to 64 KB (the 128x128 32_FLOAT damage maps)
     // get a full hash, larger ones a sampled hash (and a full one every 30 frames).
     constexpr uint64_t kSmallTexture = 64 << 10;
-    if (t.texture && (t.checked_frame == frame || t.sample_frame == frame)) return t.descriptor;
+    if (!check_relocated && t.texture && (t.checked_frame == frame || t.sample_frame == frame)) return t.descriptor;
     // Large textures: the sampled check every N frames (iPhone: each check faults ~20 cold pages of
     // guest memory back in, 15-17 ms a frame in the open world).
     if (const uint64_t every = uint64_t(std::max(1, REXCVAR_GET(gtav_native_texture_sample_frames)));
-        every > 1 && t.texture && t.bytes > kSmallTexture && t.sample_frame != ~0ull && frame - t.sample_frame < every)
+        !check_relocated && every > 1 && t.texture && t.bytes > kSmallTexture && t.sample_frame != ~0ull &&
+        frame - t.sample_frame < every)
       return t.descriptor;
     const bool watching = write_watch::Enabled() && !REXCVAR_GET(gtav_native_exact_cache);
     // Watched copies still get a full check every 64 frames: writes the watch cannot see (the
     // SDK writing guest memory through its raw physical view) were seen about once in 3 million
     // lookups (--gtav_native_write_watch_verify).
-    if (t.texture && watching && frame - t.full_frame < 64 && t.watch.Clean()) {  // no guest write since
+    if (!check_relocated && t.texture && watching && frame - t.full_frame < 64 && t.watch.Clean()) {
       tprof.watched++;
       if (REXCVAR_GET(gtav_native_write_watch_verify) && HashGuestTexture(words) != t.raw_hash)
         (write_watch::Pending(t.watch.ranges[0], t.watch.ranges[1]) ||
@@ -3220,7 +3258,7 @@ struct Backend::Impl {
       t.checked_frame = frame;
       return t.descriptor;
     }
-    if (t.texture && t.bytes > kSmallTexture &&
+    if (!check_relocated && t.texture && t.bytes > kSmallTexture &&
         frame - t.checked_frame < uint64_t(std::max(1, REXCVAR_GET(gtav_native_texture_recheck_frames))) &&
         !REXCVAR_GET(gtav_native_exact_cache)) {
       ScopedMs st{tprof.sampled_ms};
@@ -3243,7 +3281,7 @@ struct Backend::Impl {
       tprof.full++;
       tprof.full_bytes += t.bytes;
       const PreHashItem* pre = nullptr;
-      if (prehash_on && t.pre_frame == frame && !std::memcmp(t.pre_words, words, sizeof(t.pre_words)))
+      if (!check_relocated && prehash_on && t.pre_frame == frame && !std::memcmp(t.pre_words, words, sizeof(t.pre_words)))
         pre = PreHashed(t.pre_index);
       else
         prehash_misses += prehash_on;
@@ -3259,24 +3297,32 @@ struct Backend::Impl {
       prehash_next.push_back({key, nullptr, 0, {}});
       std::memcpy(prehash_next.back().words, words, 24);
     }
-    t.full_frame = frame;
-    t.sampled_hash = t.pre_sampled;
-    t.sample_frame = frame;
-    if (t.texture && raw && raw == t.raw_hash) {
-      t.checked_frame = frame;
-      return t.descriptor;
-    }
-    ScopedMs timer{t_texture};
+    const bool reuse = t.texture && raw && raw == t.raw_hash;
     DecodedTexture dec;
-    if (!DecodeGuestTexture(words, &dec)) {
+    ScopedMs timer{t_texture};
+    const bool decoded = reuse || DecodeGuestTexture(words, &dec);
+    if (check_relocated && !MatchesTextureStorage(packet.texture_sources[source - 1], words)) {
+      // The stream could have moved again while its new address was being read.
+      t.watch.epoch = 0;
+      texture_sources[source - 1].move = TextureMove::kUnavailable;
+      unavailable_textures++;
+      return kUnavailableTexture;
+    }
+    if (!decoded) {
       t.failed = true;
       return dim == 2 ? kNull3D : kNull2D;
     }
-    uint64_t content = Hash(dec.data.data(), std::min<size_t>(dec.data.size(), 1 << 20));
+    relocated_textures += check_relocated;
+    t.failed = false;
+    t.full_frame = frame;
+    t.sampled_hash = t.pre_sampled;
+    t.sample_frame = frame;
     t.checked_frame = frame;
+    if (reuse) return t.descriptor;
+    uint64_t content = Hash(dec.data.data(), std::min<size_t>(dec.data.size(), 1 << 20));
     t.raw_hash = raw;
     t.bytes = dec.data.size();
-    if (t.texture && t.content == content) return t.descriptor;
+    if (!check_relocated && t.texture && t.content == content) return t.descriptor;
     t.content = content;
     t.all_zero = std::all_of(dec.data.begin(), dec.data.end(), [](uint8_t b) { return b == 0; });
     if (t.all_zero && zero_textures_logged < 40) {
@@ -3982,7 +4028,7 @@ struct Backend::Impl {
   }
   struct FetchCache {
     std::array<uint32_t, 192> sc{};  // shared constants 0-191: descriptors, samplers, exp scales
-    uint32_t offset = 0;
+    uint32_t offset = 0, texture_sources = 0;
     bool valid = false;
   } fetch_cache;
   // Per-slot memo of TextureDescriptor + SamplerDescriptor, keyed by the six fetch words:
@@ -3990,7 +4036,7 @@ struct Backend::Impl {
   // resolve or a new frame, which bump the generation.
   struct SlotMemo {
     uint32_t words[6];
-    uint32_t dim, descriptor, sampler, generation;
+    uint32_t dim, descriptor, sampler, generation, texture_source;
   };
   static constexpr uint32_t kSlotMemoSize = 4096;
   std::vector<SlotMemo> slot_memo = std::vector<SlotMemo>(kSlotMemoSize);
@@ -4409,7 +4455,8 @@ struct Backend::Impl {
     texture_log.clear();
     // The texture/sampler descriptors of a fetch block only change at a resolve (new resolve
     // textures, layouts): a draw sharing the previous draw's block reuses its slots.
-    bool fetch_cached = !dumping && fetch_cache.valid && fetch_cache.offset == d.fetch;
+    bool fetch_cached = !dumping && fetch_cache.valid && fetch_cache.offset == d.fetch &&
+                        fetch_cache.texture_sources == d.texture_sources;
     if (fetch_cached) std::memcpy(sc, fetch_cache.sc.data(), sizeof(fetch_cache.sc));
     tprof.cached_blocks += fetch_cached;
     auto slots_start = prof.on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -4425,18 +4472,25 @@ struct Backend::Impl {
       if ((words[0] & 3) == 2) exp_scale = std::bit_cast<float>(uint32_t((int32_t(words[3] << 13) >> 26) + 127) << 23);
       std::memcpy(&sc[160 + slot], &exp_scale, 4);
       if ((words[0] & 3) != 2) continue;
+      uint32_t source = 0;
+      if (d.texture_sources) std::memcpy(&source, f.At(d.texture_sources) + slot * 4, sizeof(source));
       uint32_t dim;
       uint32_t descriptor;
       uint32_t mix = words[0] * 0x9E3779B1u;
       for (int w = 1; w < 6; w++) mix = (mix ^ words[w]) * 0x9E3779B1u;
       SlotMemo& memo = slot_memo[(mix >> 20) & (kSlotMemoSize - 1)];
-      if (!dumping && memo.generation == slot_generation && std::memcmp(memo.words, words, 24) == 0) {
+      if (!dumping && memo.generation == slot_generation && memo.texture_source == source &&
+          std::memcmp(memo.words, words, 24) == 0) {
         slot_memo_hits++;
         sc[memo.dim * 32 + slot] = memo.descriptor;
         sc[96 + slot] = memo.sampler;
         continue;
       }
-      descriptor = TextureDescriptor(list, words, &dim);
+      descriptor = TextureDescriptor(list, words, &dim, f, source);
+      if (descriptor == kUnavailableTexture) {
+        stat_skipped++;
+        return;
+      }
       if (dumping) {
         uint32_t base = FetchBaseAddress(words) & 0x1FFFFFFF;
         char kind = descriptor <= kNullCube ? 'N' : resolved_latest.count(base) ? 'R' : 'T';
@@ -4502,6 +4556,7 @@ struct Backend::Impl {
         memo.descriptor = descriptor;
         memo.sampler = sc[96 + slot];
         memo.generation = slot_generation;
+        memo.texture_source = source;
       }
     }
     if (!fetch_cached && prof.on)
@@ -4510,6 +4565,7 @@ struct Backend::Impl {
     if (!fetch_cached && !dumping) {
       std::memcpy(fetch_cache.sc.data(), sc, sizeof(fetch_cache.sc));
       fetch_cache.offset = d.fetch;
+      fetch_cache.texture_sources = d.texture_sources;
       fetch_cache.valid = true;
     }
     prof.Mark(prof.fetch);
@@ -6135,6 +6191,8 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   s.grow_list = list;
   s.stat_draws = s.stat_skipped = s.stat_pipelines_created = s.stat_textures = s.stat_rewritten = 0;
   s.relocated_draws = s.unavailable_draws = 0;
+  s.relocated_textures = s.unavailable_textures = 0;
+  s.texture_sources.assign(f.texture_sources.size(), {});
   s.notes.clear();
   s.take_notes = REXCVAR_GET(gtav_native_flicker_catch);
   s.t_shader = s.t_pipeline = s.t_texture = s.t_resolve = 0;
@@ -6289,13 +6347,16 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
     }
   }
   if (s.converter_pool) s.converter_pool->Finish();  // the frame's vertex data is in upload memory
-  const bool lost = s.lost_pipeline || s.lost_vs || s.lost_ps || s.unavailable_draws;
+  const bool lost = s.lost_pipeline || s.lost_vs || s.lost_ps || s.unavailable_draws || s.unavailable_textures;
   if (s.lost_pipeline || s.lost_vs || s.lost_ps)
     REXLOG_INFO("[native] frame {} lost draws: {} pipelines compiling, {} vertex / {} pixel shaders not ready; first: {}",
                 f.index, s.lost_pipeline, s.lost_vs, s.lost_ps, s.lost_first);
   if (s.relocated_draws || s.unavailable_draws)
     REXLOG_INFO("[native] frame {} moved geometry: {} draws recovered, {} without a verified copy",
                 f.index, s.relocated_draws, s.unavailable_draws);
+  if (s.relocated_textures || s.unavailable_textures)
+    REXLOG_INFO("[native] frame {} moved textures: {} recovered, {} without a verified copy",
+                f.index, s.relocated_textures, s.unavailable_textures);
   s.lost_pipeline = s.lost_vs = s.lost_ps = 0;
   s.pipeline_wait_ms = 0;
   s.lost_first.clear();

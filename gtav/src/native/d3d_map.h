@@ -40,6 +40,8 @@ constexpr uint32_t kDevUpIndices = 13852;   // BeginIndexedVertices: index data 
 constexpr uint32_t kDevRenderTargets = 12816;      // 4 surfaces (GetRenderTarget 83806F00)
 constexpr uint32_t kDevIndexBuffer = 12812;       // current IB (DrawIndexedVertices 83811030 reads it)
 constexpr uint32_t kDevDepthStencil = 12832;       // GetDepthStencilSurface 83806F48
+constexpr uint32_t kDevTextures = 12920;  // SetTexture body 8380A8D0; reset loop 8381B9F8
+constexpr uint32_t kDevTextureCount = 26;
 constexpr uint32_t kDevViewport = 13024;
 // Vertex declaration object: element count at +24, D3DVERTEXELEMENT9 array (12 bytes each) at +52.
 constexpr uint32_t kDeclCount = 24;
