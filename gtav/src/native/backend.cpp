@@ -6878,21 +6878,32 @@ struct Backend::Impl {
     // Shown with draws missing (no complete frame yet, or the repeat ran out): it is not kept as
     // the frame to repeat.
     if (lost) return nullptr;
-    if (!held || held_width != front.width || held_height != front.height || held_format != front.format) {
+    // The movie and the scene can resolve the same guest dimensions at different host scales.
+    // Match the physical extent before copying so both images cover the whole copy region.
+    const uint32_t width = Sz(front.width, front.scale), height = Sz(front.height, front.scale);
+    if (!held || held_width != width || held_height != height || held_format != front.format) {
+      auto texture = device->createTexture(RenderTextureDesc::Texture2D(width, height, 1, front.format));
+      auto view = texture ? texture->createTextureView(RenderTextureViewDesc::Texture2D(front.format)) : nullptr;
+      const uint32_t new_descriptor = view ? AllocDescriptor() : kOverflow;
+      if (new_descriptor < kFirstTextureDescriptor) {
+        held_valid = false;
+        return nullptr;
+      }
       if (held) {
         layouts.erase(held.get());
         dead_textures.push_back(std::move(held));
+        dead_views.push_back(std::move(held_view));
+        pending_free_descriptors.push_back(held_descriptor);
       }
-      held = device->createTexture(
-          RenderTextureDesc::Texture2D(Sz(front.width, front.scale), Sz(front.height, front.scale), 1, front.format));
-      held_view = held->createTextureView(RenderTextureViewDesc::Texture2D(front.format));
-      if (!held_descriptor) held_descriptor = AllocDescriptor();
+      held = std::move(texture);
+      held_view = std::move(view);
+      held_descriptor = new_descriptor;
       texture_set->setTexture(held_descriptor, held.get(), RenderTextureLayout::SHADER_READ, held_view.get());
-      held_width = front.width, held_height = front.height, held_format = front.format;
+      held_width = width, held_height = height, held_format = front.format;
     }
     Transition(list, front.texture.get(), RenderTextureLayout::COPY_SOURCE);
     Transition(list, held.get(), RenderTextureLayout::COPY_DEST);
-    RenderBox box(0, 0, int32_t(Sz(front.width, front.scale)), int32_t(Sz(front.height, front.scale)));
+    RenderBox box(0, 0, int32_t(width), int32_t(height));
     list->copyTextureRegion(RenderTextureCopyLocation::Subresource(held.get()),
                             RenderTextureCopyLocation::Subresource(front.texture.get()), 0, 0, 0, &box);
     Transition(list, held.get(), RenderTextureLayout::SHADER_READ);
