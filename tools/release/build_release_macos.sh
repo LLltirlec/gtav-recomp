@@ -10,9 +10,9 @@
 #   LICENSES_DIR  LLVM.txt and DirectXShaderCompiler.txt
 # Needs Xcode (clang, the macOS SDK), CMake, Ninja, Python 3. The SDK tree must be v0.10.0 +
 # rexglue-sdk-gtav-linux.patch, XenosRecomp + xenosrecomp-gtav.patch, plume + plume-gtav.patch.
-# The SDK's thirdparty/sdl3 must be release-3.4.22 (+ the Android hunk of sdl3-gtav.patch; its
-# events hunk is upstream there): SDL 3.4.12+ drives wired Xbox One / Series pads over libusb on
-# macOS. The v0.10.0 pin (8bf3b72, March 2026) predates that. libusb is built here (build_libusb_macos.sh).
+# Use SDL release-3.4.22, which supports wired Xbox One / Series pads over libusb on macOS.
+# The SDK's v0.10.0 SDL pin (8bf3b72, March 2026) predates that support. This script builds libusb
+# with build_libusb_macos.sh.
 set -eu
 OUT=$1 LLVM=$2 LIC=$3; shift 3
 R=$(cd "$(dirname "$0")/../.." && pwd)
@@ -37,7 +37,7 @@ JOBS=$J "$R/tools/release/build_libusb_macos.sh" "$R/rexglue-sdk/out/libusb"
 (cd "$R/rexglue-sdk" &&
   cmake --preset mac-arm64 -B out/build/mac-rel -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
     -DCMAKE_INSTALL_PREFIX="$SDK" "-DCMAKE_C_FLAGS=$F" "-DCMAKE_CXX_FLAGS=$F" \
-    "-DCMAKE_OBJC_FLAGS=$F" "-DCMAKE_OBJCXX_FLAGS=$F" -DREXGLUE_BUILD_TESTS=OFF \
+    "-DCMAKE_OBJC_FLAGS=$F" "-DCMAKE_OBJCXX_FLAGS=$F" -DREXGLUE_ENABLE_TRACY=OFF -DREXGLUE_BUILD_TESTS=OFF \
     -DSDL_HIDAPI_LIBUSB_SHARED=OFF "-DLibUSB_LIBRARY=$USB/lib/libusb-1.0.0.dylib" \
     "-DLibUSB_INCLUDE_PATH=$USB/include/libusb-1.0" \
     -DSYSCONFDIR=/etc &&  # the Vulkan loader would embed the install prefix; VK_DRIVER_FILES is set at run time
