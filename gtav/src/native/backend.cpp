@@ -5294,7 +5294,10 @@ struct Backend::Impl {
     // equal on every corner, so the extrapolated fourth corner fetches the same record.
     const bool rect_cpu = d.primitive == 8 && !rect_gs;
     const IndexSource ix = IndexData(f, d);
-    if (rect_cpu && (d.count < 3 || (d.indexed && (!ix.data || !ix.bytes)))) {  // (RectGather's conditions)
+    const uint32_t first_index = d.snap_index_size ? 0 : d.start;
+    const uint32_t index_unit = d.index32 ? 4 : 2;
+    if ((rect_cpu && d.count < 3) ||
+        (d.indexed && (!ix.data || (uint64_t(first_index) + d.count) * index_unit > ix.bytes))) {
       stat_skipped++;
       return false;
     }
@@ -5309,6 +5312,15 @@ struct Backend::Impl {
         return false;
       }
       const bool snapped = d.snap_vertices && !inline_data && !rec.indirect;
+      if (!d.indexed && !rect_cpu && !rec.indirect) {
+        const int64_t first = int64_t(d.start) - (snapped ? d.snap_first : 0);
+        const uint32_t bytes = inline_data ? d.inline_size : sb.size - sb.offset;
+        const uint32_t vertices = snapped ? d.snap_vertices : bytes / std::max(sb.stride, 1u);
+        if (first < 0 || first + d.count > vertices) {
+          stat_skipped++;
+          return false;
+        }
+      }
       if (rect_cpu || inline_data || snapped) continue;
       rec.stream_key[s] = Hash(&sb, sizeof(sb), decl.conversion_hash ^ s);
       rec.stream_buffer[s] = LookupBuffer(rec.stream_key[s]);
@@ -5574,7 +5586,7 @@ struct Backend::Impl {
       if (!d.indexed) {
         v = int64_t(d.start) + i - snap_first;
       } else {
-        uint32_t at = (first_index + i) * unit;
+        const uint64_t at = (uint64_t(first_index) + i) * unit;
         if (at + unit > ix.bytes) {
           rc.rect_src[i] = ~0u;
           continue;
@@ -6042,14 +6054,17 @@ struct Backend::Impl {
       // Quad list -> triangle list (0 1 2, 0 2 3 per quad); triangle fan -> triangle list (0 i i+1).
       const bool quad = d.primitive == 13;
       uint32_t tris = quad ? d.count / 4 * 2 : d.count >= 3 ? d.count - 2 : 0;
+      if (!tris) {
+        rc.skipped++;
+        return;
+      }
       auto a = ContextUpload(rc, uint64_t(tris) * 3 * 4, 16);
       uint32_t* out = reinterpret_cast<uint32_t*>(a.cpu);
       const uint8_t* guest = d.indexed ? ix.data : nullptr;
       uint32_t unit = d.index32 ? 4 : 2;
       auto index = [&](uint32_t i) -> uint32_t {
         if (!d.indexed) return d.start + i - snap_first;
-        uint32_t at = (first_index + i) * unit;
-        if (at + unit > ix.bytes) return 0;
+        const uint64_t at = (uint64_t(first_index) + i) * unit;
         return unit == 4 ? be32(guest + at) : uint32_t(guest[at] << 8 | guest[at + 1]);
       };
       if (quad) {

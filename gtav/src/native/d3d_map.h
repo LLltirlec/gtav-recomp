@@ -26,6 +26,7 @@ constexpr uint32_t kSetViewport = 0x8380DC68;            // 0.54, unconfirmed
 
 // D3D::CDevice layout (offsets shared with Skate 3's XDK).
 constexpr uint32_t kDevFetchConstants = 0x480;  // 32 x 6 dwords (xe_gpu_texture_fetch_t)
+constexpr uint32_t kDevStream0Fetch = 0x778;   // SetStreamSource (83806D50), then -8 per stream
 constexpr uint32_t kDevVsConstants = 1920;      // ALU constant shadow, bank 0x4000
 constexpr uint32_t kDevPsConstants = 6016;      // ALU constant shadow, bank 0x4400
 constexpr uint32_t kDevCmdWrite = 0x30;         // PM4 command buffer write pointer
