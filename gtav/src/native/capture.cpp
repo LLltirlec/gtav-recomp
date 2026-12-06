@@ -432,20 +432,27 @@ void OnDraw(uint32_t write, uint64_t vs_hash, const uint8_t* captured_vs) {
 }
 }  // namespace pm4scan
 
-// Copies the index slice and the vertex range a draw reaches (all or nothing), through push(data,
-// size) -> offset, into d.snap_*.
-template <class Push>
-static void SnapshotDrawData(DrawCommand& d, Push&& push) {
+// Copies the index slice and the vertex range a draw reaches into the same arena.
+static void SnapshotDrawData(DrawCommand& d, ByteArena& arena) {
   auto* mem = REX_KERNEL_MEMORY();
+  const size_t before = arena.size();
+  auto push = [&](const uint8_t* data, uint32_t size) {
+    uint32_t offset = uint32_t(arena.size());
+    std::memcpy(arena.Grow(size), data, size);
+    return offset;
+  };
   uint32_t first = d.start, last = d.start + d.count;  // vertices [first, last)
   if (d.indexed) {
     uint32_t isz = d.index32 ? 4 : 2;
     const uint8_t* ip = d.index_address ? mem->TranslatePhysical(d.index_address) : nullptr;
     first = ~0u, last = 0;
-    if (ip && uint64_t(d.start + d.count) * isz <= d.index_size) {
+    if (ip && d.count && (uint64_t(d.start) + d.count) * isz <= d.index_size) {
       ip += size_t(d.start) * isz;
       d.snap_index = push(ip, d.count * isz);
       d.snap_index_size = d.count * isz;
+      // Streaming can change guest memory between the copy and the scan. Use the indices
+      // that the renderer will actually replay to find the matching vertex range.
+      ip = arena.data() + d.snap_index;
       for (uint32_t i = 0; i < d.count; i++) {
         uint32_t v = isz == 4 ? be32(ip + 4 * i) : uint32_t(ip[2 * i] << 8 | ip[2 * i + 1]);
         if (isz == 4 || v != 0xFFFF) first = std::min(first, v), last = std::max(last, v + 1);
@@ -465,7 +472,10 @@ static void SnapshotDrawData(DrawCommand& d, Push&& push) {
       d.snap_vertices = std::min<uint32_t>(d.snap_vertices, uint32_t((hi - lo) / sb.stride));
     }
   }
-  if (!d.snap_vertices) d.snap_index_size = 0;  // all or nothing
+  if (!d.snap_vertices) {
+    d.snap_index_size = 0;
+    arena.Shrink(arena.size() - before);
+  }
 }
 
 // --gtav_native_fence_copy: the renderer records a frame after its Swap, but the command processor
@@ -641,17 +651,11 @@ static void FenceReached(uint32_t value) {
       }
       ByteArena& arena = found->second;
       const size_t before = arena.size();
-      SnapshotDrawData(c.d, [&](const uint8_t* data, uint32_t size) {
-        uint32_t at = uint32_t(arena.size());
-        std::memcpy(arena.Grow(size), data, size);
-        return at;
-      });
+      SnapshotDrawData(c.d, arena);
       if (c.d.snap_vertices) {
         g_copy_stats.copies++;
         g_copy_stats.bytes += arena.size() - before;
         g_fence_copies[{p.frame, p.draw}] = std::move(c);
-      } else {
-        arena.Shrink(arena.size() - before);
       }
     }
     g_pending_copies.pop_front();
@@ -1093,7 +1097,7 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
   if (REXCVAR_GET(gtav_native_check_draw_data))
     d.data_hash = DrawDataHash(d, [](uint32_t a) { return REX_KERNEL_MEMORY()->TranslatePhysical(a); });
   if (REXCVAR_GET(gtav_native_snapshot_draws) && !d.is_inline) {
-    SnapshotDrawData(d, [](const uint8_t* data, uint32_t size) { return g_packet.Push(data, size); });
+    SnapshotDrawData(d, g_packet.arena);
   } else if (!d.is_inline && REXCVAR_GET(gtav_native_fence_copy)) {
     // (Stored only when it changes, which is once: a store per draw kept the line in this
     // thread's hands, and the command processor reads it at every fence.)

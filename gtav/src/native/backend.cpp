@@ -3994,7 +3994,7 @@ struct Backend::Impl {
     VertexElement elements[kMaxVertexElements];
     vertex_layout::HostLayout vl;
     uint64_t layout_hash = 0;
-    uint64_t stream_hash[kMaxStreams] = {};
+    uint64_t conversion_hash = 0;
   };
 
   RenderPipeline* Pipeline(uint64_t key, RenderShader* vs, RenderShader* ps, const vertex_layout::HostLayout& vl,
@@ -4491,7 +4491,7 @@ struct Backend::Impl {
     // What last_shared's block was built from (null: something a record does not name).
     const uint32_t* shared_slots = nullptr;
     uint32_t shared_words[32];
-    std::vector<uint8_t> convert_scratch;
+    std::vector<uint8_t> convert_scratch, guest_buffer_scratch;
     // CPU rect lists (no geometry shaders, see rect_gs). rect_src: the source vertex of every rect
     // corner as the draw fetches it (host stream index, ~0u when out of range); rect_conv: each
     // stream converted to the host layout.
@@ -4709,8 +4709,8 @@ struct Backend::Impl {
         std::memcpy(m.elements, d.elements, bytes);
         vertex_layout::Build(d, &m.vl);
         m.layout_hash = LayoutHash(m.vl);
-        for (uint32_t s = 0; s < kMaxStreams; s++)
-          m.stream_hash[s] = Hash(m.vl.elements, sizeof(RenderInputElement) * m.vl.element_count, s);
+        // The guest layout also determines how each converted stream is decoded.
+        m.conversion_hash = Hash(d.elements, bytes, m.layout_hash);
       } else if (slot->count != d.element_count || std::memcmp(slot->elements, d.elements, bytes) != 0) {
         continue;
       }
@@ -5310,7 +5310,7 @@ struct Backend::Impl {
       }
       const bool snapped = d.snap_vertices && !inline_data && !rec.indirect;
       if (rect_cpu || inline_data || snapped) continue;
-      rec.stream_key[s] = Hash(&sb, sizeof(sb), decl.stream_hash[s]);
+      rec.stream_key[s] = Hash(&sb, sizeof(sb), decl.conversion_hash ^ s);
       rec.stream_buffer[s] = LookupBuffer(rec.stream_key[s]);
     }
     for (auto& a : rec.raw) a = 0;
@@ -5339,7 +5339,7 @@ struct Backend::Impl {
         uint64_t layout, vs;
         uint32_t start, count, base_vertex, index_address, indexed;
         uint32_t pad = 0;  // explicit: hashed as bytes, and the initialiser below left the padding as it was
-      } k{decl.layout_hash, rec.rect_share ? reinterpret_cast<uintptr_t>(&decl) ^ uint64_t(rec.indirect) : d.vs_hash,
+      } k{decl.conversion_hash, rec.rect_share ? reinterpret_cast<uintptr_t>(&decl) ^ uint64_t(rec.indirect) : d.vs_hash,
           d.start, d.count, uint32_t(d.base_vertex), d.index_address, d.indexed};
       rec.rect_site = Hash(&d.streams, sizeof(d.streams), Hash(&k, sizeof(k)));
       rec.rect = &rect_cache[rec.rect_site];
@@ -5535,12 +5535,17 @@ struct Backend::Impl {
     content = pre ? pre->raw : Hash(guest, guest_size);
     if (prehash_on && guest_size <= kSmallBuffer) rc.prehash_next.push_back({key, guest, guest_size, {}});
     b.full_frame = frame;
-    if (guest_size > kSmallBuffer) b.sampled = SampledHash(guest, guest_size);
     if (!b.buffer || b.content != content || b.size != host_size) {
+      // The buffer can change during streaming. Hash the bytes used for conversion.
+      if (rc.guest_buffer_scratch.size() < guest_size) rc.guest_buffer_scratch.resize(size_t(guest_size));
+      uint8_t* source = rc.guest_buffer_scratch.data();
+      if (guest_size) std::memcpy(source, guest, size_t(guest_size));
+      content = Hash(source, guest_size);
+      if (guest_size > kSmallBuffer) b.sampled = SampledHash(source, guest_size);
       if (b.buffer) rc.dead_buffers.push_back(std::move(b.buffer));  // an in-flight frame may read it
       b.buffer = device->createBuffer(RenderBufferDesc::UploadBuffer(
           std::max<uint64_t>(host_size, 16), RenderBufferFlag::VERTEX | RenderBufferFlag::INDEX));
-      ConvertInto(rc, static_cast<uint8_t*>(b.buffer->map()), host_size, convert);
+      ConvertInto(rc, static_cast<uint8_t*>(b.buffer->map()), host_size, [&](uint8_t* out) { convert(out, source); });
       rc.conv_bytes[3] += host_size;
       rc.conv_draws[3]++;
       b.content = content;
@@ -5853,8 +5858,9 @@ struct Backend::Impl {
         if (vl.elements[n].slotIndex != s) continue;
         job.elements[job.count++] = {vl.info[n], d.elements[vl.guest_index[n]].offset, vl.host_offset[n]};
       }
-      auto convert = [&](uint8_t* out) {
+      auto convert = [&](uint8_t* out, const uint8_t* source) {
         StreamJob j = job;
+        j.guest = source;
         j.out = out;
         ConvertStream(j);
       };
@@ -5876,7 +5882,7 @@ struct Backend::Impl {
         // The snapshot's bytes are the key: the same vehicle/ped data frame after frame is
         // converted once. Entries unused for a few frames are dropped (EvictSnapCache).
         const uint64_t bytes = uint64_t(vertices) * stride, host = uint64_t(vertices) * host_stride;
-        const uint64_t key = Hash(&sb, sizeof(sb), decl.stream_hash[s]);
+        const uint64_t key = Hash(&sb, sizeof(sb), decl.conversion_hash ^ s);
         const uint64_t skey = Hash(guest, bytes, key ^ (host << 20));
         SnapEntry* entry;
         {
@@ -5889,7 +5895,7 @@ struct Backend::Impl {
           if (e.buffer) rc.dead_buffers.push_back(std::move(e.buffer));
           e.buffer = device->createBuffer(
               RenderBufferDesc::UploadBuffer(std::max<uint64_t>(host, 16), RenderBufferFlag::VERTEX));
-          ConvertInto(rc, static_cast<uint8_t*>(e.buffer->map()), host, convert);
+          ConvertInto(rc, static_cast<uint8_t*>(e.buffer->map()), host, [&](uint8_t* out) { convert(out, guest); });
           e.size = host;
           rc.snap_bytes += host;
           rc.conv_bytes[2] += host;
@@ -5908,7 +5914,7 @@ struct Backend::Impl {
           job.out = a.cpu;
           converter->Push(job);
         } else {
-          ConvertInto(rc, a.cpu, uint64_t(vertices) * host_stride, convert);
+          ConvertInto(rc, a.cpu, uint64_t(vertices) * host_stride, [&](uint8_t* out) { convert(out, guest); });
         }
         ref = RenderBufferReference(a.buffer, a.offset);
       } else {
@@ -6060,11 +6066,11 @@ struct Backend::Impl {
     } else if (d.indexed) {
       const uint8_t* guest = ix.data;
       uint32_t unit = d.index32 ? 4 : 2;
-      auto swap = [&](uint8_t* out) { SwapIndices(out, guest, ix.bytes, unit); };
+      auto swap = [&](uint8_t* out, const uint8_t* source) { SwapIndices(out, source, ix.bytes, unit); };
       RenderBufferReference ib_ref;
       if (ix.inline_indices) {  // CPU-written per draw: per-frame upload memory, never cached
         auto a = ContextUpload(rc, ix.bytes, 16);
-        ConvertInto(rc, a.cpu, ix.bytes, swap);
+        ConvertInto(rc, a.cpu, ix.bytes, [&](uint8_t* out) { swap(out, guest); });
         ib_ref = RenderBufferReference(a.buffer, a.offset);
       } else {
         ib_ref = RenderBufferReference(ValidateBuffer(rc, *rec.index_buffer, rec.index_key, d.index_address, guest,
