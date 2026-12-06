@@ -2660,12 +2660,8 @@ struct Backend::Impl {
   }
   RenderTarget* bound_depth = nullptr;
 
-  // Guest textures stay cached after the game streams them out, so a long drive filled the
-  // 32768-entry descriptor heap (and VRAM). At frame start, when under 10% of the heap is left,
-  // the least recently bound textures (unused for 10 s or more) are released down to 20% free;
-  // their descriptors and textures go through the per-frame deferred frees (in use by frames
-  // still on the GPU). The slot memo and fetch cache are reset per frame, so nothing still
-  // holds an evicted descriptor.
+  // Guest textures stay cached after the game streams them out. Reclaim idle textures before
+  // the descriptor heap fills, and retire them in batches after the owning frame's fence.
   uint32_t textures_evicted = 0;
   // Texture memory budget (--gtav_native_texture_budget_mb): the descriptor-based eviction below only
   // runs when the heap is nearly full, and the open world reached ~23,000 cached textures (several
@@ -2746,9 +2742,7 @@ struct Backend::Impl {
       CachedTexture& t = it->second;
       if (t.descriptor >= kFirstTextureDescriptor) pending_free_descriptors.push_back(t.descriptor);
       if (t.texture) freed_bytes += t.bytes;
-      if (t.view) dead_views.push_back(std::move(t.view));
-      if (t.texture) dead_textures.push_back(std::move(t.texture));
-      texture_bytes_total -= t.bytes;
+      RetireCachedTexture(t);
       textures.erase(it);
       released++;
     }
@@ -2759,36 +2753,54 @@ struct Backend::Impl {
                   freed_bytes / 1048576.0, textures.size(), (total - freed_bytes) / 1048576.0);
   }
   uint32_t budget_logs = 0, buffer_budget_logs = 0, low_memory_logs = 0, total_drift_logs = 0;
+  uint32_t descriptor_eviction_batches = 0;
+
+  void RetireCachedTexture(CachedTexture& texture) {
+    if (texture.view) dead_views.push_back(std::move(texture.view));
+    if (texture.texture) {
+      layouts.erase(texture.texture.get());
+      dead_textures.push_back(std::move(texture.texture));
+    }
+    texture_bytes_total -= texture.bytes;
+  }
 
   void EvictTextures() {
     EvictTexturesOverBudget();
-    auto available = [&] { return kTextureDescriptors - next_descriptor + uint32_t(free_descriptors.size()); };
-    if (available() >= kTextureDescriptors / 10) return;
+    constexpr uint32_t kReclaimThreshold = kTextureDescriptors / 4;
+    constexpr uint32_t kUrgentThreshold = kTextureDescriptors / 10;
+    constexpr uint32_t kEmergencyThreshold = 1024;
+    constexpr uint32_t kBatch = 128;
+    constexpr uint32_t kEmergencyBatch = 512;
+    const uint32_t available = kTextureDescriptors - next_descriptor + uint32_t(free_descriptors.size());
+    if (available >= kReclaimThreshold || (available >= kUrgentThreshold && frame % 8)) return;
+
+    uint32_t pending = uint32_t(pending_free_descriptors.size());
+    for (const auto& p : parked) pending += uint32_t(p.pending_free_descriptors.size());
+    if (available + pending >= kReclaimThreshold) return;
+
     constexpr uint64_t kMinIdleFrames = 600;
     std::vector<std::pair<uint64_t, uint64_t>> idle;  // used_frame, key
     for (const auto& [key, t] : textures)
-      if (frame - t.used_frame >= kMinIdleFrames && (t.texture || t.failed)) idle.emplace_back(t.used_frame, key);
-    std::sort(idle.begin(), idle.end());
-    uint32_t want = kTextureDescriptors / 5, freed = 0, released = 0;
-    for (const auto& [used, key] : idle) {
-      if (available() + freed >= want) break;
+      if (t.descriptor >= kFirstTextureDescriptor && frame - t.used_frame >= kMinIdleFrames)
+        idle.emplace_back(t.used_frame, key);
+    const uint32_t batch = available < kEmergencyThreshold ? kEmergencyBatch : kBatch;
+    const size_t count = std::min({idle.size(), size_t(batch), size_t(kReclaimThreshold - available - pending)});
+    if (!count) return;
+    std::partial_sort(idle.begin(), idle.begin() + count, idle.end());
+    for (size_t i = 0; i < count; ++i) {
+      const uint64_t key = idle[i].second;
       auto it = textures.find(key);
       CachedTexture& t = it->second;
-      if (t.descriptor >= kFirstTextureDescriptor) {
-        pending_free_descriptors.push_back(t.descriptor);
-        freed++;
-      }
-      if (t.view) dead_views.push_back(std::move(t.view));
-      if (t.texture) dead_textures.push_back(std::move(t.texture));
-      texture_bytes_total -= t.bytes;
+      pending_free_descriptors.push_back(t.descriptor);
+      RetireCachedTexture(t);
       textures.erase(it);
-      released++;
     }
-    if (released) texture_memo.fill({});
-    textures_evicted += released;
-    REXLOG_INFO("[native] texture cache: {} free descriptors left, released {} textures idle for {}+ frames "
-                "({} descriptors back after this frame; {} released so far, {} cached)",
-                available(), released, kMinIdleFrames, freed, textures_evicted, textures.size());
+    texture_memo.fill({});
+    textures_evicted += uint32_t(count);
+    if (++descriptor_eviction_batches <= 20 || descriptor_eviction_batches % 100 == 0)
+      REXLOG_INFO("[native] texture cache: {} free descriptors left, queued {} idle textures for retirement "
+                  "({} descriptors already pending; {} released so far, {} cached)",
+                  available, count, pending, textures_evicted, textures.size());
   }
 
   uint32_t AllocDescriptor() {
