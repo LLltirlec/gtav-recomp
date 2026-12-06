@@ -6939,6 +6939,11 @@ struct Backend::Impl {
                                                                     : src->format;
     // A multisampled source is resolved by the hardware, which needs matching formats.
     if (!depth_resolve && src->msaa) dst_format = src->format;
+    // The ocean repeatedly resolves tiled height and velocity fields from this EDRAM
+    // region. Use the regular resolve path to preserve the feedback on MoltenVK.
+    const bool wave_field = !depth_resolve && dst_format == RenderFormat::R32_FLOAT &&
+                            dw == 128 && dh == 128 && (words[0] >> 31) && surface.pitch == 160 &&
+                            source == 0 && regs::Color(r, 0).base == 0;
     // Cube destinations get six faces, mip-chained ones their mips. These are written by the
     // copy shader; a multisampled source is first resolved into a single-sampled scratch target.
     bool cube = ((words[5] >> 9) & 3) == 3 && dw == dh;
@@ -7051,7 +7056,7 @@ struct Backend::Impl {
       src_descriptor = scratch.descriptor;
     }
     bool in_pass = false;
-    if (shader_copy && !depth_resolve && s == 1.0f &&
+    if (!wave_field && shader_copy && !depth_resolve && s == 1.0f &&
         FetchResolve(list, r, src, int(source), dst, dst_format, x1, y1, x2, y2, px, py)) {
       in_pass = true;  // copied inside the source's render pass, which goes on
       if (seqdiag) {
