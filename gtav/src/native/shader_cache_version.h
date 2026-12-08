@@ -4,7 +4,7 @@
 
 namespace gtav::native {
 
-inline constexpr char kSpirvCacheSuffix[] = "_coissue";
+inline constexpr char kSpirvCacheSuffix[] = "_coissue_carrays";
 
 inline std::string SpirvCacheStem(const std::string& name) { return name + kSpirvCacheSuffix; }
 
@@ -13,6 +13,7 @@ template <typename TryStem>
 bool FindSpirvCacheStem(const std::string& name, bool allow_legacy, TryStem try_stem) {
   if (try_stem(SpirvCacheStem(name))) return true;
   if (!allow_legacy) return false;
+  if (try_stem(name + "_coissue")) return true;
   if (name.starts_with("ps_") && !name.ends_with("_tiles2") && try_stem(name + "_alu256")) return true;
   return try_stem(name);
 }

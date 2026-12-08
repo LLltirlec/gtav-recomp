@@ -5289,7 +5289,7 @@ struct Backend::Impl {
     std::unique_ptr<RenderBuffer> buffer;
     uint64_t gpu = 0, size = 0, serial = 0;
   };
-  std::unordered_map<uint32_t, MemoryImage> memory_images;
+  std::unordered_map<uint64_t, MemoryImage> memory_images;
 
   // Resolves written tiled and fetched through a linear fetch constant (GTA V's ocean simulation
   // resolves its height field tiled, then reads that memory linearly and computes the tiled
@@ -5425,8 +5425,11 @@ struct Backend::Impl {
     if (half4_stream && r.format == RenderFormat::R16G16B16A16_FLOAT &&
         g.endian == uint32_t(Endian::k8in16) && fetch_endian == uint32_t(Endian::k8in32)) {
       fetch_endian = g.endian;
+    } else if (r.format == RenderFormat::R16G16_FLOAT || r.format == RenderFormat::R16G16B16A16_FLOAT) {
+      g.endian = fetch_endian & 3;
     }
-    auto& m = memory_images[address];
+    const uint64_t image_key = uint64_t(address) | (uint64_t(g.endian) << 32);
+    auto& m = memory_images[image_key];
     if (m.buffer && m.serial == r.serial && m.size >= g.size) return m.gpu;
     if (!m.buffer || m.size < g.size) {
       if (m.buffer) dead_buffers.push_back(std::move(m.buffer));

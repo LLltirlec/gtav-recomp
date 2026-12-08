@@ -331,7 +331,7 @@ index 1c74034..391583b 100644
  {
      uint index = cubeMapData.cubeMapIndex;
 diff --git a/XenosRecomp/shader_recompiler.cpp b/XenosRecomp/shader_recompiler.cpp
-index 698a418..609e4e0 100644
+index 698a418..a3a98ae 100644
 --- a/XenosRecomp/shader_recompiler.cpp
 +++ b/XenosRecomp/shader_recompiler.cpp
 @@ -17,12 +17,12 @@ static constexpr const char* USAGE_TYPES[] =
@@ -755,6 +755,15 @@ index 698a418..609e4e0 100644
      out += "\n#else\n\n";
  
      println("cbuffer {}ShaderConstants : register(b{}, space4)", isPixelShader ? "Pixel" : "Vertex", isPixelShader ? 1 : 0);
+@@ -1210,7 +1376,7 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
+ 
+             if (constantInfo->registerCount > 1)
+             {
+-                uint32_t tailCount = (isPixelShader ? 224 : 256) - constantInfo->registerIndex;
++                uint32_t tailCount = 256 - constantInfo->registerIndex;  // Xenos PS have 256 float constants (224 = D3D9 ps_3_0); deferredLightParams at c223 (#62, PR #75)
+                 println("#define {0}(INDEX) select((INDEX) < {1}, {0}[min(INDEX, {2})], 0.0)", constantName, tailCount, tailCount - 1);
+             }
+         }
 @@ -1221,24 +1389,18 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
      out += "cbuffer SharedConstants : register(b2, space4)\n";
      out += "{\n";

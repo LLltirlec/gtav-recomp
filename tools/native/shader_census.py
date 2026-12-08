@@ -17,6 +17,9 @@ DXC = DXC_DIR / ('bin/x64/dxc.exe' if WIN else 'bin/x64/dxc-linux')
 ENV = dict(os.environ) if WIN else dict(os.environ, LD_LIBRARY_PATH=str(DXC_DIR / 'lib/x64'))
 
 
+from widen_constant_arrays import widen
+
+
 def dxc_args(pixel, src, out):
     args = [str(DXC), '-T', 'ps_6_0' if pixel else 'vs_6_0', '-HV', '2021', '-all-resources-bound',
             '-spirv', '-fvk-use-dx-layout', '-Wno-ignored-attributes', '-Qstrip_debug',
@@ -42,6 +45,8 @@ def run(path, out):
     if r.returncode != 0 or not hlsl.exists():
         tail = (r.stderr or r.stdout).strip().splitlines()[-1:] or [f'exit {r.returncode}']
         return name, 'recomp', norm(tail[0] if r.returncode >= 0 else f'signal {-r.returncode}')
+    if pixel:
+        hlsl.write_text(widen(hlsl.read_text()))
     r = subprocess.run(dxc_args(pixel, hlsl, spv), capture_output=True, text=True, env=ENV, timeout=300)
     if r.returncode != 0:
         errs = [l for l in r.stderr.splitlines() if 'error:' in l]

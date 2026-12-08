@@ -66,6 +66,7 @@ extern char** environ;
 
 #include "sources.h"
 #include "../../gtav/src/native/adreno_shader_fix.h"
+#include "../../gtav/src/native/constant_array_fix.h"
 
 namespace fs = std::filesystem;
 
@@ -1597,6 +1598,7 @@ class Installer {
           xr.Poll(INFINITE) != 0)
         return false;
       std::string text = ReadText(hlsl);
+      if (pixel) gtav::native::WidenConstantArrays(text);
       if (android || !kNoUboIos.count(name)) {
         std::string err;
         if (!gtav::adreno::UboConstants(text, &err)) {

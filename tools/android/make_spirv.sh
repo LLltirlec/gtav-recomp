@@ -25,6 +25,9 @@ one() {
   [ -s "$out" ] && [ "$out" -nt "$WORK/shader_common.h" ] && return 0
   hlsl=$WORK/$name.hlsl
   "$TOOLS/XenosRecomp" "$bin" "$hlsl" "$WORK/shader_common.h" >/dev/null 2>&1 || { echo "xr fail $name"; return 0; }
+  case $name in
+    ps_*) python3 -I "$ROOT/tools/native/widen_constant_arrays.py" "$hlsl" || { echo "widen fail $name"; return 0; } ;;
+  esac
   # Constants from uniform buffers (set 4) instead of device-address loads: ubo_constants.py.
   python3 -I "$UBO" "$hlsl" || { echo "ubo fail $name"; return 0; }
   case $name in ps_*) prof=ps_6_0; extra=;; *) prof=vs_6_0; extra=-fvk-invert-y;; esac

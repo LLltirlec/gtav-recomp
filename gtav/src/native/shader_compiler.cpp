@@ -9,6 +9,8 @@
 
 #include "shader_compiler.h"
 
+#include "constant_array_fix.h"
+
 #include "paths.h"
 
 #include <rex/cvar.h>
@@ -122,6 +124,21 @@ bool Run(const std::vector<std::string>& args) {
 
 // HLSL -> <spirv>/<name>.spv with the same DXC arguments as the offline census.
 bool CompileHlsl(const fs::path& hlsl, const std::string& name, bool pixel) {
+  if (pixel) {
+    std::ifstream input(hlsl);
+    if (!input) return false;
+    std::stringstream source;
+    source << input.rdbuf();
+    input.close();
+    std::string text = source.str();
+    if (WidenConstantArrays(text)) {
+      std::ofstream output(hlsl, std::ios::trunc);
+      output << text;
+      output.close();
+      if (!output) return false;
+      REXLOG_INFO("[native] shader {}: constant array accessors widened", name);
+    }
+  }
   const fs::path tools = ToolsDir(), spirv = SpirvDirPath();
   const fs::path tmp = spirv / (name + ".spv.tmp"), out = spirv / (name + ".spv");
 #ifdef _WIN32
