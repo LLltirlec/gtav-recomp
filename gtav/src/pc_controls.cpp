@@ -47,6 +47,7 @@
 #include <fstream>
 #include <vector>
 #include "native/paths.h"
+#include "script/script.h"
 
 REX_EXTERN(__imp__sub_82CE9CA8);  // PLAYER_PED_ID
 REX_EXTERN(sub_82C728A8);         // LOAD_STREAM(name, soundset)
@@ -416,6 +417,7 @@ void Select(PPCContext& ctx, uint8_t* base, uint32_t ped, int request) {
 REX_HOOK_RAW(sub_82CE9CA8) {
   const uint32_t call = ctx.r3.u32;
   __imp__sub_82CE9CA8(ctx, base);
+  gtav::script::OnScriptThread(ctx, base);
   const auto now = std::chrono::steady_clock::now();
   int request = rex::input::mnk::TakeWeaponRequest();
   if (!request && now < g_next_check) return;

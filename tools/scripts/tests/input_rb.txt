@@ -1,0 +1,3 @@
+# RB (0x0200) held for 0.5 s every 3 s, for controller_test.lua.
+0.00 0.50 0200 0 0 0 0 0 0
+3.00 0.01 0000 0 0 0 0 0 0

@@ -7,6 +7,8 @@
 // the only limit: with the emulated GPU's vblank at 60 Hz (--vsync=true) other waits still
 // tie it to the display, so uncapped play also wants --vsync=false.
 
+#include "script/script.h"
+
 #include <rex/cvar.h>
 #include <rex/hook.h>
 #include <rex/logging.h>
@@ -193,6 +195,7 @@ void CarryClocks(uint8_t* base, const ClockSnapshot& before) {
 
 REX_EXTERN(__imp__sub_827B5878);
 REX_HOOK_RAW(sub_827B5878) {
+  gtav::script::NoteFrame();
   {  // (the frame's work: since the end of the last frame's wait)
     const auto now = std::chrono::steady_clock::now();
     if (g_work_start.time_since_epoch().count())

@@ -86,6 +86,8 @@ set(GTAV_SOURCES
     src/native/write_watch.cpp
     src/native/shader_compiler.cpp
     src/native/touch_controls.cpp
+    src/script/natives.cpp
+    src/script/lua_host.cpp
 )
 
 if(WIN32)
@@ -276,6 +278,31 @@ if(GTAV_NATIVE_VALIDATION)
     target_compile_definitions(plume PRIVATE VULKAN_VALIDATION_LAYER_ENABLED)
 endif()
 target_link_libraries(gtav PRIVATE plume)
+
+# Lua 5.4 for the script host (src/script). Compiled as C++, so a script error unwinds through the
+# C++ glue (exceptions) instead of longjmp-ing over it. Only the libraries the host opens are built
+# (no io, os, package or debug). GTAV_LUA_DIR: a local Lua source tree; otherwise the tag is fetched.
+set(GTAV_LUA_DIR "" CACHE PATH "Lua 5.4 source tree (empty: fetch it)")
+if(NOT GTAV_LUA_DIR)
+    include(FetchContent)
+    FetchContent_Declare(gtav_lua_src
+        GIT_REPOSITORY https://github.com/lua/lua.git
+        GIT_TAG 1ab3208a1fceb12fca8f24ba57d6e13c5bff15e3)
+    FetchContent_MakeAvailable(gtav_lua_src)
+    set(GTAV_LUA_DIR ${gtav_lua_src_SOURCE_DIR})
+endif()
+set(GTAV_LUA_SOURCES lapi lcode lctype ldebug ldo ldump lfunc lgc llex lmem lobject lopcodes lparser
+    lstate lstring ltable ltm lundump lvm lzio lauxlib lbaselib lcorolib lmathlib lstrlib ltablib lutf8lib)
+list(TRANSFORM GTAV_LUA_SOURCES PREPEND ${GTAV_LUA_DIR}/)
+list(TRANSFORM GTAV_LUA_SOURCES APPEND .c)
+set_source_files_properties(${GTAV_LUA_SOURCES} PROPERTIES LANGUAGE CXX)
+add_library(gtav_lua STATIC ${GTAV_LUA_SOURCES})
+set_target_properties(gtav_lua PROPERTIES POSITION_INDEPENDENT_CODE ON LINKER_LANGUAGE CXX)
+target_include_directories(gtav_lua PUBLIC ${GTAV_LUA_DIR})
+if(NOT MSVC)
+    target_compile_options(gtav_lua PRIVATE -w)
+endif()
+target_link_libraries(gtav PRIVATE gtav_lua)
 
 # The texture decoder uses the SDK's Xenos texture helpers (TextureInfo, tiling), which live in
 # the xenos GPU plugin library.
