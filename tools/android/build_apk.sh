@@ -43,7 +43,9 @@ cp "${LIBS[@]}" "$SDK_LIB/librexruntime.so" "$SDK_LIB/librexgpu-xenos.so" \
    "$NDK_LIBCXX" stage/lib/arm64-v8a/
 "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-debug stage/lib/arm64-v8a/*.so
 cp base.apk unaligned.apk
-(cd stage && zip -q -X ../unaligned.apk classes.dex && zip -q -X -0 -r ../unaligned.apk lib)
+mkdir -p stage/assets/licenses
+cp "$ROOT/tools/release/licenses/Lua.txt" stage/assets/licenses/
+(cd stage && zip -q -X -r ../unaligned.apk classes.dex assets && zip -q -X -0 -r ../unaligned.apk lib)
 
 "$BT/zipalign" -f -P 16 4 unaligned.apk aligned.apk
 if [ ! -f "$KEY" ]; then

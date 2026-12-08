@@ -55,6 +55,7 @@ FILES = [
 ]
 
 LICENSES = [
+    (REPO / "tools/release/licenses/Lua.txt", "third_party/Lua.txt"),
     (REPO / "LICENSE", "gtav-recomp-GPL-3.0.txt"),
     (SDK / "LICENSE", "ReXGlue-SDK.txt"),
     (XR / "LICENSE.md", "XenosRecomp.txt"),

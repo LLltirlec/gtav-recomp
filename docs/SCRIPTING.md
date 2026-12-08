@@ -160,11 +160,10 @@ things. Taken by default:
   1-9, Space, Shift, Control, Alt (character wheel), Tab, CapsLock, Return, Backspace, Escape, P,
   arrows, Home, Insert, Delete, PageUp/PageDown, the brackets, Numpad 4-9 (aircraft, submarines)
   and F5-F7 (switch to Michael, Franklin, Trevor).
-- The runtime: F1 (settings), F8 (replay), F9 and N (frame dump, ~350 MB each), F10 and M
+- The runtime: F1 (settings), F2 (achievements), F8 (replay), F9 and N (frame dump, ~350 MB each), F10 and M
   (screenshot), F11 (fullscreen).
 
-Free: F2-F4, F12, B, I, J, K, L, O, T, U, Y, End, 0, the other numpad keys (the examples use F2,
-F3, F4, F12, O, K, L, J, B, Y, U, T and End between them). Players can rebind
+Free: F3-F4, F12, B, I, J, K, L, O, T, U, Y, End, 0 and the other numpad keys. Players can rebind
 the game's controls, so make your keys settings at the top of the script. On Mac keyboards the
 F-keys are brightness, Mission Control, volume and so on unless the player holds fn (or turns on
 "Use F1, F2, etc. keys as standard function keys"); a letter key avoids that.

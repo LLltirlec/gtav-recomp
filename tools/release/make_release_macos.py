@@ -49,6 +49,7 @@ DXC = XR / "thirdparty" / "dxc-bin"
 FS = REPO / "gtav" / "fs"
 
 LICENSES = [
+    (REPO / "tools/release/licenses/Lua.txt", "third_party/Lua.txt"),
     (REPO / "LICENSE", "gtav-recomp-GPL-3.0.txt"),
     (REPO / "LICENSE", "third_party/GPL-3.0.txt"),  # binutils' PowerPC disassembler (SDK)
     (SDK / "LICENSE", "ReXGlue-SDK.txt"),

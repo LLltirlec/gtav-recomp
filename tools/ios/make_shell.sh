@@ -28,6 +28,7 @@ if [ -f "$CACHE" ] && grep -qE '^GTAV_PREBUILT_NATIVE_SHADERS:PATH=.+' "$CACHE";
 fi
 rm -rf "$APP" "$OUT/interface" "$OUT/include" "$OUT/LICENSES"; mkdir -p "$APP" "$OUT/interface" "$OUT/include" "$OUT/LICENSES"
 cp "$SHELL_EXE" "$APP/gtav"
+cp "$R/tools/release/licenses/Lua.txt" "$APP/Lua-License.txt"
 cp "$SDK/lib/librexruntime.dylib" "$SDK/lib/librexgpu-xenos.dylib" "$APP/"
 cp "$MOLTENVK_FW/MoltenVK" "$APP/libMoltenVK.dylib"
 chmod u+w "$APP"/*.dylib
