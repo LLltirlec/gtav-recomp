@@ -141,20 +141,28 @@ constexpr const char* kSafeGpuLag = "6";
 constexpr const char* kFastGpuLag = "4";
 
 void ApplyPreset(bool best) {
-#ifdef __ANDROID__
+#if GTAV_MENU_PHONE
   // Phones: the per-pixel sun tiles cost no measurable fps (same-run A/B on an Adreno 730), and
-  // without them the game's per-tile shortcut shows gray 16x16 blocks at object edges.
+  // without them the game's per-tile shortcut shows gray 16x16 blocks at object edges. (The
+  // iPhone took the desktop branch until 11-27: "Max performance" turned them off there.)
   SetBool("gtav_native_tile_penumbra_all", true);
 #else
   SetBool("gtav_native_tile_penumbra_all", best);
 #endif
 #if GTAV_MENU_PHONE
+  // Phones compile a new pipeline in ~150 ms: in the foreground that was a hitch per new object.
   SetBool("gtav_native_async_pipelines", true);
 #else
   SetBool("gtav_native_async_pipelines", !best);
 #endif
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+  // iPhone 13 mini, 11-27, same-run A/B standing: 6 | 4 ms = 21.8 | 22.3 fps, b ahead in 1 of 3
+  // report lines. Nothing to gain there, so the tested value stays in both presets.
+  rex::cvar::SetFlagByName("gpu_skip_rendering_lag_ms", kSafeGpuLag);
+#else
   rex::cvar::SetFlagByName("gpu_skip_rendering_lag_ms", best ? kSafeGpuLag : kFastGpuLag);
-#ifdef __ANDROID__
+#endif
+#if GTAV_MENU_PHONE
   // Phones: "Best image" is also the steady one, locked at 30 fps with vsync (sustained play heats
   // the phone less and throttles later); "Max performance" runs uncapped.
   rex::cvar::SetFlagByName("gtav_fps_limit", best ? "30" : "0");

@@ -1,12 +1,17 @@
 // gtav - MetalFX on the native renderer's Metal backend (see metalfx.h). Built with ARC.
 #include "metalfx.h"
 
+#import <Availability.h>
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 
 #include <mutex>
 
 #include <rex/logging.h>
+
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000 || __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
+#define GTAV_HAS_METALFX_FRAME_INTERPOLATION 1
+#endif
 
 namespace gtav::native::metalfx {
 
@@ -38,6 +43,7 @@ struct TemporalState {
 };
 TemporalState g_temporal;
 
+#ifdef GTAV_HAS_METALFX_FRAME_INTERPOLATION
 struct InterpolatorState {
   id scaler = nil;  // id<MTLFXFrameInterpolator> (macOS/iOS 26)
   NSUInteger in_w = 0, in_h = 0, out_w = 0, out_h = 0;
@@ -47,6 +53,7 @@ struct InterpolatorState {
   bool unsupported = false;
 };
 InterpolatorState g_interpolator;
+#endif
 std::mutex g_mutex;
 
 }  // namespace
@@ -148,6 +155,7 @@ bool TemporalScale(plume::RenderCommandList* list, const TemporalInputs& in) {
 }
 
 bool Interpolate(plume::RenderCommandList* list, const InterpolateInputs& in) {
+#ifdef GTAV_HAS_METALFX_FRAME_INTERPOLATION
   std::lock_guard lock(g_mutex);
   auto& t = g_interpolator;
   if (t.unsupported) return false;
@@ -231,6 +239,10 @@ bool Interpolate(plume::RenderCommandList* list, const InterpolateInputs& in) {
     return true;
   }
   t.unsupported = true;
+#else
+  (void)list;
+  (void)in;
+#endif
   return false;
 }
 
