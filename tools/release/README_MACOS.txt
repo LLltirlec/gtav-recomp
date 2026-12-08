@@ -50,6 +50,7 @@ Create bug report); with a controller, RB + Back. Keyboard and mouse use GTA V P
 Press the Xbox or PS button to open the profile and achievements panel over the game.
 Use the D-pad and A / Cross, and press B / Circle to close. F2 also toggles the panel
 if macOS handles the controller's Xbox or PS button itself.
+With keyboard and mouse, Control+Command releases the mouse. Click the game window to capture it again.
 Keyboard: Space = A, Backspace = B, Return = Start, WASD = left stick, arrows = right stick.
 Logs: <game folder>/data/logs (gtav.log for the game, install.log for setup).
 

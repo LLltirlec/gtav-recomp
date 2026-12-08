@@ -633,17 +633,44 @@ class Renderer {
 
   // --mnk_mouse: mouse look needs the pointer locked to the native window (the SDK locks its
   // hidden one). Released while the menu is open or the window is in the background.
+  // Control+Command (Linux: Ctrl+Super) gives the pointer back to the desktop, as in VMware Fusion
+  // and Parallels; the next click in the game window takes it again (that click is not the game's).
+  // F1 needs fn on Mac laptops, so the menu was no way out.
+  static inline std::atomic<bool> mouse_released_{false};
+  static bool IsReleaseChord(const SDL_KeyboardEvent& k) {
+    SDL_Keymod mod = k.mod;
+    switch (k.scancode) {  // the key just pressed may not be in mod yet
+      case SDL_SCANCODE_LCTRL: case SDL_SCANCODE_RCTRL: mod |= SDL_KMOD_CTRL; break;
+      case SDL_SCANCODE_LGUI: case SDL_SCANCODE_RGUI: mod |= SDL_KMOD_GUI; break;
+      default: return false;
+    }
+    return (mod & SDL_KMOD_CTRL) && (mod & SDL_KMOD_GUI);
+  }
   bool mouse_locked_ = false;
   static inline std::atomic<bool> mouse_lock_wanted_{false};
   void UpdateMouseLock() {
     if (!window_ || REXCVAR_GET(gtav_native_hidden)) return;
-    const bool want = rex::cvar::GetFlagByName("mnk_mode") == "true" &&
-                      rex::cvar::GetFlagByName("mnk_mouse") == "true" && !menu::IsOpen() && native_focused_;
+    const bool look = rex::cvar::GetFlagByName("mnk_mode") == "true" && rex::cvar::GetFlagByName("mnk_mouse") == "true";
+    // The SDK's mnk driver locks its own (hidden) window too: released means released there as well.
+    if (look) rex::input::mnk::SetMouseLookActive(!mouse_released_.load());
+    const bool want = look && !menu::IsOpen() && native_focused_ && !mouse_released_;
     if (want == mouse_locked_) return;
     mouse_locked_ = want;
     mouse_lock_wanted_ = want;
     SDL_RunOnMainThread(
-        [](void* w) { SDL_SetWindowRelativeMouseMode(static_cast<SDL_Window*>(w), mouse_lock_wanted_.load()); },
+        [](void* w) {
+          auto* window = static_cast<SDL_Window*>(w);
+          const bool lock = mouse_lock_wanted_.load();
+          SDL_SetWindowRelativeMouseMode(window, lock);
+          if (rex::cvar::GetFlagByName("gtav_native") != "on") return;  // shadow mode keeps its title
+#ifdef __APPLE__
+          const char* locked_title = "GTA V - Control+Command releases the mouse";
+#else
+          const char* locked_title = "GTA V - Ctrl+Super releases the mouse";
+#endif
+          SDL_SetWindowTitle(window, lock ? locked_title
+                                          : mouse_released_ ? "GTA V - click to capture the mouse" : "GTA V");
+        },
         window_, false);
   }
 #endif
@@ -793,6 +820,17 @@ class Renderer {
                       (e->key.scancode == SDL_SCANCODE_ESCAPE && (menu::IsOpen() || !MnkMode())))
                     menu::OnEscape();
                 }
+#if !defined(__ANDROID__) && !(defined(__APPLE__) && TARGET_OS_IPHONE)
+                if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat && e->key.windowID == native_window_id_ &&
+                    MnkMode() && IsReleaseChord(e->key))
+                  mouse_released_ = true;
+                // The click that takes the pointer back is not the game's (no shot fired on the way in).
+                if (e->type == SDL_EVENT_MOUSE_BUTTON_DOWN && mouse_released_ &&
+                    e->button.windowID == native_window_id_ && !menu::IsOpen()) {
+                  mouse_released_ = false;
+                  return true;
+                }
+#endif
                 MenuInput(e);
 #if !defined(__ANDROID__) && !(defined(__APPLE__) && TARGET_OS_IPHONE)
                 ForwardToSdk(e);
