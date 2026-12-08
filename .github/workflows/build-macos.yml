@@ -36,7 +36,11 @@ jobs:
           checkout_dependency hedge-dev/XenosRecomp 990d03b thirdparty/XenosRecomp
 
           git -C rexglue-sdk apply "$GITHUB_WORKSPACE/rexglue-sdk-gtav-linux.patch"
-          git -C rexglue-sdk/thirdparty/sdl3 apply "$GITHUB_WORKSPACE/sdl3-gtav.patch"
+          # SDL 3.4.22 supports wired Xbox controllers via libusb on macOS.
+          sdl_path=rexglue-sdk/thirdparty/sdl3
+          sdl_commit=4efb4a0d95e8187a77f2574d197e6843e483c5bf
+          git -C "$sdl_path" fetch --depth 1 origin "$sdl_commit"
+          git -C "$sdl_path" checkout --detach "$sdl_commit"
           git -C rexglue-sdk/thirdparty/FFmpeg apply "$GITHUB_WORKSPACE/ffmpeg-gtav.patch"
           git -C thirdparty/plume apply "$GITHUB_WORKSPACE/plume-gtav.patch"
           git -C thirdparty/XenosRecomp apply "$GITHUB_WORKSPACE/xenosrecomp-gtav.patch"
