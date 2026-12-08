@@ -777,6 +777,19 @@ class Renderer {
 #endif
           SDL_AddEventWatch(
               [](void*, SDL_Event* e) {
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+                if (e->type == SDL_EVENT_WINDOW_SAFE_AREA_CHANGED || e->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+                    e->type == SDL_EVENT_WINDOW_SHOWN) {
+                  if (SDL_Window* win = SDL_GetWindowFromID(e->window.windowID)) {
+                    SDL_Rect safe;
+                    const float density = SDL_GetWindowPixelDensity(win);
+                    if (SDL_GetWindowSafeArea(win, &safe) && density > 0.0f) {
+                      safe_left_px_.store(int(float(safe.x) * density), std::memory_order_relaxed);
+                      safe_top_px_.store(int(float(safe.y) * density), std::memory_order_relaxed);
+                    }
+                  }
+                }
+#endif
 #if !defined(__ANDROID__) && !(defined(__APPLE__) && TARGET_OS_IPHONE)
                 // Controls menu waiting for a key: this one is the new binding (Esc cancels).
                 if (controls::Capturing()) {
@@ -1557,8 +1570,15 @@ class Renderer {
       fps_frames_ = 0;
       fps_since_ = now;
     }
-    if (backend_ok_ && REXCVAR_GET(gtav_native_fps))
+    if (backend_ok_ && REXCVAR_GET(gtav_native_fps)) {
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+      const int32_t x = std::max(safe_left_px_.load(std::memory_order_relaxed), int(w * 6 / 100)) + 8;
+      const int32_t y = std::max(safe_top_px_.load(std::memory_order_relaxed), int(h * 3 / 100)) + 8;
+      backend_.DrawCounter(list_, fps_value_, x, y, std::max(1u, h / 540), kSwapchainFormat);
+#else
       backend_.DrawCounter(list_, fps_value_, 8, 8, std::max(1u, h / 720), kSwapchainFormat);
+#endif
+    }
     if (backend_ok_) {
       double frame_ms = fps_value_ ? 1000.0 / fps_value_ : 0.0;
       if (ImDrawData* menu_data = menu::Frame(w, h, fps_value_, frame_ms, PendingShaders()))
@@ -1857,6 +1877,9 @@ class Renderer {
   }
 
   static inline std::atomic<bool> key_dump_{false}, key_shot_{false};  // F9 / F10 (window thread)
+  // Phones: the window's safe area in pixels (left, top), from SDL_EVENT_WINDOW_SAFE_AREA_CHANGED.
+  // In landscape the iPhone's Dynamic Island and rounded corners cover the top-left (#41).
+  static inline std::atomic<int> safe_left_px_{0}, safe_top_px_{0};
   static inline std::atomic<bool> key_replay_{false};                   // F8
   std::string readback_restore_;  // readback_resolve to restore after a shadow-mode F9 dump
   uint64_t readback_restore_at_ = 0;
