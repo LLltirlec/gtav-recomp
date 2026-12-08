@@ -1815,6 +1815,13 @@ struct Backend::Impl {
   std::vector<std::unique_ptr<RenderBuffer>> dead_buffers;
   std::vector<std::unique_ptr<RenderTextureView>> dead_views;
   std::vector<std::unique_ptr<RenderFramebuffer>> dead_framebuffers;
+  // Buffers whose frame completed, destroyed a few per frame (FrameComplete): the buffer budget
+  // releases ~13,000 at a time every few minutes, and destroying them in one go took 350-550 ms
+  // (about 33 us each on an M5), a visible freeze every time.
+  std::deque<std::unique_ptr<RenderBuffer>> buffer_graveyard;
+  // The same for textures, which the texture budget and a descriptor shortage also release in
+  // batches (~3,300 at once when descriptors run low: ~95 ms in one go).
+  std::deque<std::unique_ptr<RenderTexture>> texture_graveyard;
 
   void RetireFramebuffers() {
     for (auto& [k, fb] : framebuffers) dead_framebuffers.push_back(std::move(fb));
@@ -6470,8 +6477,28 @@ void Backend::FrameComplete(uint32_t slot) {
   // Views and framebuffers reference their textures: release them first.
   p.dead_framebuffers.clear();
   p.dead_views.clear();
-  p.dead_textures.clear();
-  p.dead_buffers.clear();
+  {
+    // The frame that could read them is done: queue them and destroy a bounded number per frame
+    // (~1.5 ms each; more when a queue grows, so it always drains within a few hundred frames).
+    bool memory_pressure = false;
+#if GTAV_MOBILE && defined(__APPLE__)
+    const int32_t low = REXCVAR_GET(gtav_native_low_memory_mb);
+    memory_pressure = low > 0 && os_proc_available_memory() < (uint64_t(low) << 20);
+#endif
+    auto drain = [memory_pressure](auto& grave, auto& dead) {
+      if (memory_pressure) {
+        grave.clear();
+        dead.clear();
+        return;
+      }
+      for (auto& r : dead) grave.push_back(std::move(r));
+      dead.clear();
+      const size_t n = std::min(grave.size(), std::max<size_t>(48, grave.size() / 256));
+      for (size_t i = 0; i < n; i++) grave.pop_front();
+    };
+    drain(impl_->texture_graveyard, p.dead_textures);  // their views are already gone
+    drain(impl_->buffer_graveyard, p.dead_buffers);
+  }
   // Resolves the CPU may read (--gtav_native=on): into guest memory now that the GPU wrote them.
   if (!p.writebacks.empty()) {
     auto* mem = REX_KERNEL_MEMORY();
