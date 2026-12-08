@@ -15,6 +15,7 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -76,8 +77,14 @@ bool HasSafeEntries(const std::filesystem::path& package) {
     for (char& ch : path)
       if (ch == '\\') ch = '/';
     if (path.empty() || path.front() == '/' || path.find(':') != std::string::npos) return false;
-    for (const auto& component : std::filesystem::u8path(path))
+    std::string_view remaining(path);
+    while (!remaining.empty()) {
+      const size_t end = remaining.find('/');
+      const auto component = remaining.substr(0, end);
       if (component.empty() || component == "." || component == "..") return false;
+      if (end == std::string_view::npos) break;
+      remaining.remove_prefix(end + 1);
+    }
     for (const auto& child : entry->children()) entries.push_back(child.get());
   }
   return true;
