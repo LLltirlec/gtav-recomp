@@ -8,4 +8,11 @@ cp() { xcrun devicectl device copy to --device $D --domain-type appDataContainer
          --source "$1" --destination "$2" >/dev/null; }
 "$R/tools/ios/make_app.sh" --install | grep -E "app:|installed"
 cp "$R/tools/ios/args.txt" Documents/args.txt && echo "args pushed"
-if [ "${1:-}" = "--spirv" ]; then cp "$R/build/ios/spirv" Documents/spirv && echo "spirv pushed"; fi
+if [ "${1:-}" = "--spirv" ]; then
+  for dir in spirv_metal spirv; do
+    if [ -d "$R/build/ios/$dir" ]; then
+      cp "$R/build/ios/$dir" "Documents/$dir"
+      echo "$dir pushed"
+    fi
+  done
+fi

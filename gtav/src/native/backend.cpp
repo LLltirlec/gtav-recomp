@@ -7031,15 +7031,13 @@ struct Backend::Impl {
     uint32_t bytes;
     bool inline_indices;  // CPU-written per draw (in the packet)
   };
-  // A draw's index in its frame (draws are recorded from f.draws in place): the draw guard's key.
-  static uint32_t DrawIndex(const FramePacket& f, const DrawCommand& d) { return uint32_t(&d - f.draws.data()); }
-
-  static IndexSource IndexData(const FramePacket& f, const DrawCommand& d, bool* guarded = nullptr) {
+  static IndexSource IndexData(const FramePacket& f, const DrawCommand& d, uint32_t draw_index,
+                               bool* guarded = nullptr) {
     thread_local std::vector<uint8_t> scratch;  // (the draw guard's copy, per recording thread)
     if (guarded) *guarded = false;
     return {d.inline_index_size ? f.At(d.inline_indices)
             : d.snap_index_size ? f.At(d.snap_index)
-            : d.index_address   ? draw_guard::View(d.index_address, d.index_size, f.index, DrawIndex(f, d), scratch, guarded)
+            : d.index_address   ? draw_guard::View(d.index_address, d.index_size, f.index, draw_index, scratch, guarded)
                                 : nullptr,
             d.inline_index_size ? d.inline_index_size : d.snap_index_size ? d.snap_index_size : d.index_size,
             d.inline_index_size != 0 || d.snap_index_size != 0};
@@ -7306,6 +7304,7 @@ struct Backend::Impl {
 
   // False: the draw is skipped (nothing for DrawBack).
   bool DrawFront(RenderCommandList* list, const FramePacket& f, const DrawCommand& original, DrawRecord& rec) {
+    rec.index = uint32_t(&original - f.draws.data());
     const DrawCommand* draw = &original;
     if (!original.snap_vertices && (original.geometry.index.sample || original.geometry.streams)) {
       DrawCommand moved = original;
@@ -7922,7 +7921,7 @@ struct Backend::Impl {
     // tiled-lighting rects' vertex shaders fetch by an index computed from POSITION.zw (the tile),
     // equal on every corner, so the extrapolated fourth corner fetches the same record.
     const bool rect_cpu = d.primitive == 8 && !rect_gs;
-    const IndexSource ix = IndexData(f, d);
+    const IndexSource ix = IndexData(f, d, rec.index);
     if (rect_cpu && (d.count < 3 || (d.indexed && (!ix.data || !ix.bytes)))) {  // (RectGather's conditions)
       stat_skipped++;
       return false;
@@ -8105,7 +8104,6 @@ struct Backend::Impl {
     rec.vp = vp;
     rec.scissor = scissor;
     rec.d = &d;
-    rec.index = uint32_t(&d - f.draws.data());
     rec.pipeline = pipeline;
     rec.decl = &decl;
     rec.slots = slots;
@@ -8267,14 +8265,14 @@ struct Backend::Impl {
   // The source vertex of every rect corner, counted from the lowest one the draw uses
   // (*min_vertex): the streams are converted and hashed from there, not from the start of the
   // buffer (a draw far into a shared buffer paid for everything before it).
-  bool RectGather(RecordContext& rc, const FramePacket& f, const DrawCommand& d, bool indirect, uint32_t* min_vertex,
-                  uint32_t* max_vertex) {
+  bool RectGather(RecordContext& rc, const FramePacket& f, const DrawCommand& d, uint32_t draw_index, bool indirect,
+                  uint32_t* min_vertex, uint32_t* max_vertex) {
     uint32_t rects = d.count / 3;
     rc.rect_src.resize(size_t(rects) * 3);
     if (!rects) return false;
     const uint32_t snap_first = d.snap_vertices && !indirect ? d.snap_first : 0;
     const uint32_t first_index = d.snap_index_size ? 0 : d.start;
-    const IndexSource ix = IndexData(f, d);
+    const IndexSource ix = IndexData(f, d, draw_index);
     if (d.indexed && (!ix.data || !ix.bytes)) return false;
     uint32_t unit = d.index32 ? 4 : 2, top = 0, low = ~0u;
     for (uint32_t i = 0; i < rects * 3; i++) {
@@ -8546,7 +8544,7 @@ struct Backend::Impl {
       }
     }
     if (rect_cpu && !rect_shared) {
-      if (!RectGather(rc, f, d, rec.indirect, &rect_min, &rect_max)) {
+      if (!RectGather(rc, f, d, rec.index, rec.indirect, &rect_min, &rect_max)) {
         rc.skipped++;
         return;
       }
@@ -8574,7 +8572,7 @@ struct Backend::Impl {
       const uint8_t* guest = (inline_data ? f.At(d.inline_vertices)
                               : snapped   ? f.At(d.snap_stream[s])
                                           : draw_guard::View(sb.address + sb.offset, sb.size - sb.offset, f.index,
-                                                             DrawIndex(f, d), rc.guard_scratch[s], &guarded)) +
+                                                             rec.index, rc.guard_scratch[s], &guarded)) +
                              size_t(rect_skip) * stride;
       StreamJob job;
       job.guest = guest, job.stride = stride, job.host_stride = host_stride, job.vertices = vertices;
@@ -8671,7 +8669,7 @@ struct Backend::Impl {
           // where the game streamed in place under unrecorded frames (12-03, first drive through).
           std::memcpy(a.cpu,
                       inline_data ? f.At(d.inline_vertices)
-                                  : draw_guard::View(sb.address + sb.offset, bytes, f.index, DrawIndex(f, d),
+                                  : draw_guard::View(sb.address + sb.offset, bytes, f.index, rec.index,
                                                      rc.guard_scratch[e.stream]),
                       bytes);
           // A fence copy (the game passed the fence after this draw before it was recorded and may
@@ -8778,7 +8776,7 @@ struct Backend::Impl {
     const uint32_t snap_first = d.snap_vertices && !rec.indirect ? d.snap_first : 0;
     const uint32_t first_index = d.snap_index_size ? 0 : d.start;
     bool ix_guarded = false;
-    const IndexSource ix = IndexData(f, d, &ix_guarded);
+    const IndexSource ix = IndexData(f, d, rec.index, &ix_guarded);
     if (rect_cpu) {
       list->drawInstanced(rect_draw_vertices, 1, 0, 0);
     } else if (d.primitive == 13 || d.primitive == 5) {

@@ -1381,7 +1381,9 @@ class Installer {
     }
     // Everything the phone needs but its game files is inside the app: shaders, the known-good
     // hashes its setup screen checks the discs against, and the default arguments.
-    if (!PhoneShaders(app / L"spirv", false)) return Fail();
+    if (!PhoneShaders(app / L"spirv_metal", PhoneShaderProfile::kIosMetal) ||
+        !PhoneShaders(app / L"spirv", PhoneShaderProfile::kIosVulkan))
+      return Fail();
     fs::copy_file(root_ / L"tools" / L"game_dll" / L"expected.txt", app / L"expected.txt",
                   fs::copy_options::overwrite_existing, ec);
     if (ec) return SetError(L"Could not copy expected.txt into the iPhone app");
@@ -1457,7 +1459,7 @@ class Installer {
       if (!Codegen() || !CheckGenerated() || !Compile()) return Fail();
       if (!LinkAndroid(pack / L"libgtav_game.so")) return Fail();
     }
-    if (!PhoneShaders(pack / L"spirv", true)) return Fail();
+    if (!PhoneShaders(pack / L"spirv", PhoneShaderProfile::kAndroid)) return Fail();
     fs::copy_file(root_ / L"tools" / L"game_dll" / L"expected.txt", pack / L"expected.txt",
                   fs::copy_options::overwrite_existing, ec);
     if (ec) return SetError(L"Could not copy expected.txt into the Android pack");
@@ -1577,8 +1579,14 @@ class Installer {
   // desktop game uses. Android (Adreno) also: 1ull shifts made 32-bit in shader_common.h, every
   // shader's constants from uniform buffers, and 64-bit integers lowered to uvec2 afterwards
   // (adreno_shader_fix.cpp: byte-identical to the Python passes).
-  bool PhoneShaders(const fs::path& spirv, bool android) {
-    ui_.Stage(android ? L"Translating the shaders for Android..." : L"Translating the shaders for iPhone...");
+  enum class PhoneShaderProfile { kAndroid, kIosMetal, kIosVulkan };
+
+  bool PhoneShaders(const fs::path& spirv, PhoneShaderProfile profile) {
+    const bool android = profile == PhoneShaderProfile::kAndroid;
+    const bool metal = profile == PhoneShaderProfile::kIosMetal;
+    ui_.Stage(android ? L"Translating the shaders for Android..."
+                      : metal ? L"Translating the shaders for iPhone (Metal)..."
+                              : L"Translating the shaders for iPhone (Vulkan)...");
 #ifdef __APPLE__
     const fs::path tools = home_ / L"tools";  // SyncRuntime's copy
 #else
@@ -1589,7 +1597,7 @@ class Installer {
 #else
     const wchar_t *kXr = L"XenosRecomp", *kDxc = L"dxc";
 #endif
-    const fs::path work = data_ / L"build" / (android ? L"spirv_android" : L"spirv_ios");
+    const fs::path work = data_ / L"build" / (android ? L"spirv_android" : metal ? L"spirv_ios_metal" : L"spirv_ios");
     const fs::path phone_cache = home_ / (android ? L"android" : L"iphone") / L"shader_cache";
     std::error_code ec;
     fs::create_directories(spirv, ec);
@@ -1679,7 +1687,8 @@ class Installer {
         return false;
       std::string text = ReadText(hlsl);
       if (pixel) gtav::native::WidenConstantArrays(text);
-      if (android || !kNoUboIos.count(name)) {
+      // Plume Metal reads constants through GPU addresses. Keep those loads for every Metal shader.
+      if (!metal && (android || !kNoUboIos.count(name))) {
         std::string err;
         if (!gtav::adreno::UboConstants(text, &err)) {
           std::ofstream(log, std::ios::app) << err << "\n";
