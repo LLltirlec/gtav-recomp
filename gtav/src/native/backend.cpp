@@ -904,6 +904,20 @@ bool IsFixed16(RenderFormat f) {
   return f == RenderFormat::R16G16_SNORM || f == RenderFormat::R16G16B16A16_SNORM;
 }
 
+// What a resolve multiplies each value by on its way from the source target to the destination.
+// The hardware writes value * 2^exp_bias (D3DRESOLVE_EXPONENTBIAS, flags bits 26-31) into a 16-bit
+// destination. GTA V resolves most of its 16_16 targets with -5, which keeps the fixed formats'
+// value/32 (and SSAO), but some with 0, and those textures are read as the value itself: the
+// water's 128x1 fresnel and fog table (Mirror Park lake without reflection, only refraction).
+float ResolveScale(RenderFormat src, RenderFormat dst, uint32_t flags) {
+  const float from = IsFixed16(src) ? 32.0f : 1.0f;
+  static const bool off = std::getenv("GTAV_NO_RESOLVE_BIAS") != nullptr;  // (A/B comparisons)
+  if (!IsFixed16(dst)) return from;
+  if (off) return from / 32.0f;
+  const int32_t bias = int32_t(flags) >> 26;
+  return from * std::bit_cast<float>(uint32_t(bias + 127) << 23);
+}
+
 RenderSampleCounts SampleCount(uint32_t msaa) {
   return msaa == 2 ? RenderSampleCount::COUNT_4 : msaa == 1 ? RenderSampleCount::COUNT_2 : RenderSampleCount::COUNT_1;
 }
@@ -5664,7 +5678,7 @@ struct Backend::Impl {
 
   bool FetchResolve(RenderCommandList* list, const uint8_t* r, RenderTarget* src, int source, ResolvedTexture& dst,
                     RenderFormat dst_format, uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2, uint32_t px,
-                    uint32_t py) {
+                    uint32_t py, float scale) {
     if (!fetch_resolves || !use_fetch_resolves || dumping || src->msaa || dst.storage_index == ~0u || !bound_fb ||
         dst.mips != 1 || dst.layers != 1)
       return false;
@@ -5685,7 +5699,6 @@ struct Backend::Impl {
         if (std::sscanf(range.c_str(), "%u:%u", &lo, &hi) < 1 || ordinal < lo || ordinal >= hi) return false;
       }
     }
-    float scale = (IsFixed16(src->format) ? 32.0f : 1.0f) / (IsFixed16(dst_format) ? 32.0f : 1.0f);
     uint32_t mode = IsFixed10(uint32_t(regs::Color(r, source).format)) && src->float_data ? 1 : 0;
     const int32_t fetch_debug = REXCVAR_GET(gtav_native_fetch_debug);
     if (fetch_debug >= 1 && fetch_debug <= 3) mode = 1 + uint32_t(fetch_debug);
@@ -6037,9 +6050,10 @@ struct Backend::Impl {
       Transition(list, scratch.texture.get(), RenderTextureLayout::SHADER_READ);
       src_descriptor = scratch.descriptor;
     }
+    const float copy_scale = depth_resolve ? 1.0f : ResolveScale(src->format, dst_format, rc.flags);
     bool in_pass = false;
     if (allow_fetch && shader_copy && !depth_resolve && s == 1.0f &&
-        FetchResolve(list, r, src, int(source), dst, dst_format, x1, y1, x2, y2, px, py)) {
+        FetchResolve(list, r, src, int(source), dst, dst_format, x1, y1, x2, y2, px, py, copy_scale)) {
       in_pass = true;  // copied inside the source's render pass, which goes on
       if (seqdiag) {
         seq_note += fmt::format(" [in-pass #{}{} after {} draws, pass:", fetch_candidates - 1,
@@ -6052,9 +6066,8 @@ struct Backend::Impl {
       }
     } else if (shader_copy && !depth_resolve && compute_resolves && !dumping && dst.storage_index != ~0u && s == 1.0f &&
                dst.mips == 1 && dst.layers == 1 && rc.dest_level == 0 && rc.dest_face == 0) {
-      float scale = (IsFixed16(src->format) ? 32.0f : 1.0f) / (IsFixed16(dst_format) ? 32.0f : 1.0f);
       bool encode_7e3 = IsFixed10(uint32_t(regs::Color(r, int(source)).format)) && src->float_data;
-      ComputeResolve(list, src, src_descriptor, dst, x1, y1, x2, y2, px, py, scale, encode_7e3 ? 1 : 0);
+      ComputeResolve(list, src, src_descriptor, dst, x1, y1, x2, y2, px, py, copy_scale, encode_7e3 ? 1 : 0);
     } else if (shader_copy && !depth_resolve && REXCVAR_GET(gtav_native_skip_resolves) > 0 &&
                (x2 - x1) * (y2 - y1) >= uint32_t(REXCVAR_GET(gtav_native_skip_resolves))) {
       // timing experiment only: the destination keeps stale contents
@@ -6082,10 +6095,7 @@ struct Backend::Impl {
       list->setGraphicsDescriptorSet(texture_set.get(), 1);
       list->setGraphicsDescriptorSet(texture_set.get(), 2);
       list->setGraphicsDescriptorSet(sampler_set.get(), 3);
-      float scale = (IsFixed16(src->format) ? 32.0f : 1.0f) / (IsFixed16(dst_format) ? 32.0f : 1.0f);
-      // Not applied: D3DRESOLVE_EXPONENTBIAS (flags bits 26-31, e.g. 0xEC000000 = -5). GTA V sets -5
-      // exactly on its 16_16 resolves, the same /32 the fixed-16 rule above already applies;
-      // applying both zeroed SSAO in the emulator comparison.
+      const float scale = copy_scale;
       bool encode_7e3 = !depth_resolve && IsFixed10(uint32_t(regs::Color(r, int(source)).format)) && src->float_data;
       // GTAV_NATIVE_DEPTH_FLOAT24=0 turns off the 20e4 rounding of float24 depth copies (PSDepth).
       static const bool float24_round = !std::getenv("GTAV_NATIVE_DEPTH_FLOAT24") ||

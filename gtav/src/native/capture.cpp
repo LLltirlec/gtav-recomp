@@ -910,6 +910,21 @@ void FenceCopiesRecorded(uint64_t frame) {
     DrainIncomingCopies();
     while (!g_pending_copies.empty() && g_pending_copies.front().frame <= frame) g_pending_copies.pop_front();
 #if defined(__APPLE__)
+#if TARGET_OS_IPHONE
+    static const char* kThermal[] = {"nominal", "fair", "serious", "critical"};
+    static int last_thermal = -1;
+    static auto next_thermal_log = std::chrono::steady_clock::time_point{};
+    if (frame % 120 == 0 || last_thermal < 0) {
+      const auto now = std::chrono::steady_clock::now();
+      const int current = std::clamp(gtav_ios_thermal_state(), 0, 3);
+      if (current != last_thermal || now >= next_thermal_log) {
+        REXLOG_WARN("[native] iOS: thermal state {} (available {} MB)", kThermal[current],
+                    os_proc_available_memory() >> 20);
+        last_thermal = current;
+        next_thermal_log = now + std::chrono::seconds(30);
+      }
+    }
+#endif
     if (frame % 120 == 0) {
       // phys_footprint is what jetsam counts; os_proc_available_memory is the headroom left (iOS).
       task_vm_info_data_t vm{};
@@ -919,12 +934,11 @@ void FenceCopiesRecorded(uint64_t frame) {
         malloc_statistics_t ms{};
         malloc_zone_statistics(nullptr, &ms);
         // Thermal state (NSProcessInfo: 0 nominal .. 3 critical): a hot phone throttles the GPU 2x+.
-        static const char* kThermal[] = {"nominal", "fair", "serious", "critical"};
         REXLOG_INFO("[native] memory at frame {}: footprint {} MB, available {} MB, compressed {} MB; Metal {} MB, "
                     "malloc {} MB; thermal {}",
                     frame, vm.phys_footprint >> 20, os_proc_available_memory() >> 20, vm.compressed >> 20,
                     MetalAllocatedBytes() >> 20, ms.size_in_use >> 20,
-                    kThermal[std::clamp(gtav_ios_thermal_state(), 0, 3)]);
+                    kThermal[last_thermal]);
 #else
         REXLOG_INFO("[native] memory at frame {}: footprint {} MB, compressed {} MB", frame, vm.phys_footprint >> 20,
                     vm.compressed >> 20);
