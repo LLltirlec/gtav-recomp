@@ -3,9 +3,14 @@
 // made here from the player's files.
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <vector>
+
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 
 namespace loader {
 
@@ -65,6 +70,22 @@ bool LaunchGame(const std::filesystem::path& root, std::wstring* error,
                 const std::vector<std::wstring>& extra = {});
 // Checks that can fail before anything is touched (CPU, runtime DLLs, bundled tools).
 bool Preflight(const std::filesystem::path& root, std::wstring* error);
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+// iPhone: the storage the Files app and Settings show for the volume holding `path` (which must
+// exist). statvfs counts only blocks that are free right now; iOS keeps much of a phone's storage in
+// purgeable caches it frees on demand, so statvfs can report a few GB on a phone with hundreds free.
+// `important` is NSURLVolumeAvailableCapacityForImportantUsageKey: what an app may count on for data
+// the user asked for, purgeable storage included (the system frees it as the app writes).
+// Implemented in ios_volume_space.mm (Foundation).
+struct IosVolumeSpace {
+  uint64_t important = 0;      // NSURLVolumeAvailableCapacityForImportantUsageKey
+  uint64_t opportunistic = 0;  // NSURLVolumeAvailableCapacityForOpportunisticUsageKey
+  uint64_t available = 0;      // NSURLVolumeAvailableCapacityKey (free right now, like statvfs)
+  uint64_t total = 0;          // NSURLVolumeTotalCapacityKey
+};
+bool QueryIosVolumeSpace(const std::filesystem::path& path, IosVolumeSpace* out, std::wstring* error);
+#endif
 #ifdef __APPLE__
 // The game folder can be created and is on a case-insensitive volume.
 bool CheckGameFolder(const std::filesystem::path& home, std::wstring* error);

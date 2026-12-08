@@ -281,7 +281,11 @@ class OutFile {
   bool Write(const uint8_t* data, size_t size) {
     while (size) {
       DWORD n = DWORD(std::min<size_t>(size, 64u << 20)), done = 0;
-      if (!WriteFile(h_, data, n, &done, nullptr) || done == 0) return false;
+      if (!WriteFile(h_, data, n, &done, nullptr) || done == 0) {
+        DWORD e = GetLastError();
+        disk_full_ = e == ERROR_DISK_FULL || e == ERROR_HANDLE_DISK_FULL;
+        return false;
+      }
       data += done;
       size -= done;
     }
@@ -290,8 +294,14 @@ class OutFile {
   bool Commit() {
     CloseHandle(h_);
     h_ = INVALID_HANDLE_VALUE;
-    return MoveFileExW(part_.c_str(), final_.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    if (MoveFileExW(part_.c_str(), final_.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+    const DWORD error = GetLastError();
+    disk_full_ = error == ERROR_DISK_FULL || error == ERROR_HANDLE_DISK_FULL;
+    DeleteFileW(part_.c_str());
+    return false;
   }
+  // The last Write or Commit failed because the drive is full.
+  bool DiskFull() const { return disk_full_; }
   ~OutFile() {
     if (h_ != INVALID_HANDLE_VALUE) {
       CloseHandle(h_);
@@ -301,6 +311,7 @@ class OutFile {
 
  private:
   HANDLE h_ = INVALID_HANDLE_VALUE;
+  bool disk_full_ = false;
   fs::path final_, part_;
 };
 #else
@@ -323,17 +334,25 @@ class OutFile {
     while (size) {
       ssize_t done = write(fd_, data, std::min<size_t>(size, 64u << 20));
       if (done < 0 && errno == EINTR) continue;
-      if (done <= 0) return false;
+      if (done <= 0) {
+        disk_full_ = done < 0 && (errno == ENOSPC || errno == EDQUOT);
+        return false;
+      }
       data += done;
       size -= size_t(done);
     }
     return true;
   }
   bool Commit() {
-    bool ok = close(fd_) == 0;
+    const bool closed = close(fd_) == 0;
     fd_ = -1;
-    return ok && rename(part_.c_str(), final_.c_str()) == 0;
+    if (closed && rename(part_.c_str(), final_.c_str()) == 0) return true;
+    disk_full_ = errno == ENOSPC || errno == EDQUOT;
+    unlink(part_.c_str());
+    return false;
   }
+  // The last Write or Commit failed because the volume is full.
+  bool DiskFull() const { return disk_full_; }
   ~OutFile() {
     if (fd_ >= 0) {
       close(fd_);
@@ -343,6 +362,7 @@ class OutFile {
 
  private:
   int fd_ = -1;
+  bool disk_full_ = false;
   fs::path final_, part_;
 };
 #endif
@@ -843,17 +863,66 @@ class Installer {
     return true;
   }
 
-  bool CheckSpace() {
+  // The folder whose volume the copies go to: data_, or the nearest folder above it that exists
+  // (the storage queries need an existing path).
+  fs::path SpaceProbePath() const {
+    std::error_code ec;
+    fs::path p = data_;
+    while (!p.empty() && !fs::exists(p, ec) && p.has_parent_path() && p.parent_path() != p)
+      p = p.parent_path();
+    return p.empty() ? data_ : p;
+  }
+
+  // Free space on the volume the copies go to, in bytes; false when it cannot be measured (the
+  // install then goes on, as before, and a full volume shows up as a copy error).
+  bool FreeSpace(uint64_t* free_bytes) {
 #ifdef _WIN32
-    ULARGE_INTEGER free_bytes;
-    if (!GetDiskFreeSpaceExW(root_.c_str(), &free_bytes, nullptr, nullptr)) return true;
+    ULARGE_INTEGER fb;
+    if (!GetDiskFreeSpaceExW(root_.c_str(), &fb, nullptr, nullptr)) {
+      Log(L"space: could not measure the free space on " + root_.wstring());
+      return false;
+    }
+    *free_bytes = fb.QuadPart;
+    Log(L"space: " + root_.wstring() + L": " + Gb(*free_bytes) + L" free");
+    return true;
 #else
+    const fs::path dest = SpaceProbePath();
+    Log(L"space: install destination " + data_.wstring() +
+        (dest == data_ ? std::wstring() : L" (measured at " + dest.wstring() + L")"));
+    bool have_statvfs = false;
+    uint64_t statvfs_free = 0;
     struct statvfs sv;
-    if (statvfs(data_.c_str(), &sv) != 0) return true;
-    struct {
-      uint64_t QuadPart;
-    } free_bytes = {uint64_t(sv.f_bavail) * sv.f_frsize};
+    if (statvfs(dest.c_str(), &sv) == 0) {
+      have_statvfs = true;
+      statvfs_free = uint64_t(sv.f_bavail) * sv.f_frsize;
+      Log(L"space: statvfs: " + Gb(statvfs_free) + L" free (" + std::to_wstring(uint64_t(sv.f_bavail)) +
+          L" blocks of " + std::to_wstring(uint64_t(sv.f_frsize)) + L" bytes)");
+    } else {
+      Log(L"space: statvfs failed: " + Widen(strerror(errno)));
+    }
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    // iPhone: statvfs leaves out the purgeable storage iOS frees on demand (6 GB reported on a phone
+    // with 200 GB available). The important-usage capacity is the figure Settings shows.
+    IosVolumeSpace ios;
+    std::wstring ios_err;
+    if (QueryIosVolumeSpace(dest, &ios, &ios_err)) {
+      Log(L"space: iOS volume: " + Gb(ios.important) + L" available for important usage, " +
+          Gb(ios.opportunistic) + L" for opportunistic usage, " + Gb(ios.available) +
+          L" free now, " + Gb(ios.total) + L" total");
+      *free_bytes = ios.important;
+      return true;
+    }
+    Log(L"space: iOS volume capacity unavailable (" + ios_err + L"); using statvfs");
 #endif
+    if (!have_statvfs) return false;
+    *free_bytes = statvfs_free;
+    return true;
+#endif
+  }
+
+  bool CheckSpace() {
+    uint64_t free_bytes = 0;
+    if (!FreeSpace(&free_bytes)) return true;
     uint64_t need = expected_.TotalBytes() + (data_only_ ? (512ull << 20) : (3ull << 30));  // + codegen and objects
     // Files already in place (an interrupted earlier run) count as done.
     auto have = [&](const fs::path& p, uint64_t size) {
@@ -866,10 +935,20 @@ class Installer {
            exp.size);
     if (auto* e = Find(expected_.tu, "default.xexp")) have(data_ / L"game" / L"default.xexp", e->size);
     if (auto* e = Find(expected_.tu, "update.rpf")) have(data_ / L"update" / L"update.rpf", e->size);
-    if (free_bytes.QuadPart < need)
+    Log(L"space: " + Gb(need) + L" needed, " + Gb(free_bytes) + L" available");
+    if (free_bytes < need)
       return SetError(L"Not enough free space for the game: " + Gb(need) + L" needed, " +
-                      Gb(free_bytes.QuadPart) + L" free.");
+                      Gb(free_bytes) + L" free.");
     return true;
+  }
+
+  // A copy that stopped because the volume filled up (the space check passed, but something else
+  // used the space, or the system could not free enough of its purgeable storage in time).
+  std::wstring OutOfSpace(const std::wstring& what) {
+    std::wstring s = L"Ran out of storage while copying " + what + L".";
+    uint64_t free_bytes = 0;
+    if (FreeSpace(&free_bytes)) s += L" " + Gb(free_bytes) + L" is free now.";
+    return s + L" Free up some space and start the install again: the files already copied are kept.";
   }
 
   //--- copying ---------------------------------------------------------------
@@ -909,7 +988,7 @@ class Installer {
       if (ui_.Cancelled()) return false;
       h.Update(d, n);
       if (!out.Write(d, n)) {
-        err = L"Write error on " + dest.wstring() + L" (disk full?)";
+        err = out.DiskFull() ? OutOfSpace(what) : L"Write error on " + dest.wstring() + L" (disk full?)";
         return false;
       }
       copied_ += n;
@@ -920,7 +999,8 @@ class Installer {
       if (!ui_.Cancelled()) SetError(err);
       return false;
     }
-    if (!out.Commit()) return SetError(L"Could not write " + dest.wstring());
+    if (!out.Commit())
+      return SetError(out.DiskFull() ? OutOfSpace(what) : L"Could not write " + dest.wstring());
     std::string sha = h.Hex();
     MarkDone(dest, e.size, sha);
     if (exp && (sha != exp->sha256 || e.size != exp->size)) {

@@ -430,10 +430,13 @@ if(GTAV_IOS)
     target_link_libraries(gtav PRIVATE "-framework Metal" objc)
     # Setup screen: installs the game data on the phone with the PC/Mac installer's copy stages.
     enable_language(OBJCXX)
+    # ios_volume_space.mm: the setup's free-space check (NSURL volume capacity, Foundation).
     target_sources(gtav PRIVATE src/ios_setup.mm ../loader/src/install.cpp ../loader/src/sources.cpp
-                               src/native/adreno_shader_fix.cpp)
-    set_source_files_properties(src/ios_setup.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-    target_link_libraries(gtav PRIVATE "-framework UIKit" "-framework UniformTypeIdentifiers")
+                               ../loader/src/ios_volume_space.mm src/native/adreno_shader_fix.cpp)
+    set_source_files_properties(src/ios_setup.mm ../loader/src/ios_volume_space.mm
+                                PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(gtav PRIVATE "-framework Foundation" "-framework UIKit"
+                          "-framework UniformTypeIdentifiers")
 endif()
 
 # Bug reports name the build (bug_report.cpp).
