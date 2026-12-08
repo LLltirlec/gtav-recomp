@@ -9,7 +9,7 @@
 #   LLVM_DIR      unpacked LLVM-19.1.7-macOS-ARM64 (official release)
 #   LICENSES_DIR  LLVM.txt and DirectXShaderCompiler.txt
 # Needs Xcode (clang, the macOS SDK), CMake, Ninja, Python 3. The SDK tree must be v0.10.0 +
-# rexglue-sdk-gtav-linux.patch, XenosRecomp + xenosrecomp-gtav.patch, plume + plume-gtav.patch.
+# rexglue-sdk-gtav-linux.patch, XenosRecomp + xenosrecomp-gtav.patch, plume + plume-gtav.patch + plume-gtav-residency.patch.
 # Use SDL release-3.4.22 for wired Xbox controller support via libusb (build_libusb_macos.sh).
 set -eu
 OUT=$1 LLVM=$2 LIC=$3; shift 3

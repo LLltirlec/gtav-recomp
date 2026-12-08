@@ -11,6 +11,7 @@
 #include "shader_compiler.h"
 
 #include <rex/cvar.h>
+#include <rex/graphics/format/ucode.h>
 #include <rex/kernel.h>
 #include <rex/system.h>
 #include <rex/hook.h>
@@ -48,7 +49,49 @@ std::unordered_map<uint32_t, const ConstantUse*> g_object_consts;  // -> float c
 std::unordered_map<uint64_t, std::unique_ptr<ConstantUse>> g_constant_uses;
 const ConstantUse g_all_constants;
 
+// The microcode (big-endian dwords) has a kill instruction (as xenia's Shader::kills_pixels): the
+// control flow's exec clauses, their ALU instructions' vector (kKill*) and scalar (kKills*) opcodes.
+void ParseShaderUse(const uint8_t* ucode, uint32_t dwords, ConstantUse& use) {
+  using namespace rex::graphics::ucode;
+  std::vector<uint32_t> d(dwords);
+  for (uint32_t i = 0; i < dwords; i++) d[i] = be32(ucode + 4 * i);
+  uint32_t bound = dwords / 3;
+  std::vector<ControlFlowExecInstruction> execs;
+  for (uint32_t i = 0; i < bound; i++) {
+    ControlFlowInstruction cf[2];
+    UnpackControlFlowInstructions(d.data() + i * 3, cf);
+    for (const auto& c : cf)
+      if (IsControlFlowOpcodeExec(c.opcode())) {
+        bound = std::min(bound, c.exec.address());
+        execs.push_back(c.exec);
+      }
+  }
+  if (execs.empty()) return;
+  uint32_t textures = 0;
+  for (const auto& e : execs)
+    for (uint32_t k = 0; k < e.count(); k++) {
+      const uint32_t at = (e.address() + k) * 3;
+      if (at + 3 > dwords) {
+        use.kills = true;
+        return;
+      }
+      if ((e.sequence() >> (2 * k)) & 1) {
+        const auto& fetch = *reinterpret_cast<const FetchInstruction*>(&d[at]);
+        if (fetch.opcode() != FetchOpcode::kVertexFetch)
+          textures |= 1u << fetch.texture_fetch().fetch_constant_index();
+        continue;
+      }
+      const auto& alu = *reinterpret_cast<const AluInstruction*>(&d[at]);
+      const uint32_t v = uint32_t(alu.vector_opcode()), s = uint32_t(alu.scalar_opcode());
+      if ((v >= 24 && v <= 27) || (s >= 35 && s <= 39)) use.kills = true;
+    }
+  use.texture_mask = textures;
+}
+
 const ConstantUse* MakeConstantUse(bool pixel, const uint8_t* ucode, uint32_t size, uint64_t ucode_hash) {
+  // GTAV_ALL_CONSTANTS=1 (diagnostic): every shader gets all 256 float constants copied.
+  static const bool all = std::getenv("GTAV_ALL_CONSTANTS") != nullptr;
+  if (all) return &g_all_constants;
   auto& slot = g_constant_uses[ucode_hash ^ (pixel ? 1 : 0)];
   if (slot) return slot.get();
   uint64_t bits[4];
@@ -66,6 +109,7 @@ const ConstantUse* MakeConstantUse(bool pixel, const uint8_t* ucode, uint32_t si
       use->count = r + 1;
     }
   }
+  if (size >= 12) ParseShaderUse(ucode, size / 4, *use);
   slot = std::move(use);
   return slot.get();
 }

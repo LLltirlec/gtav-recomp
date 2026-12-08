@@ -55,7 +55,7 @@ jobs:
 
           mkdir -p thirdparty
           checkout_dependency rexglue/rexglue-sdk f5337cdc947ff6d4c4196737e2c807a48f2a1fc2 rexglue-sdk
-          checkout_dependency renderbag/plume 0ce184b19270e49236afbb74052a6b267494b86b thirdparty/plume
+          checkout_dependency renderbag/plume 7b112a685a30fab8534a4d249995514cd9143dab thirdparty/plume
           checkout_dependency hedge-dev/XenosRecomp 990d03b28a27b50277ee5d8d942e1c5f873869d1 thirdparty/XenosRecomp
 
           git -C rexglue-sdk submodule update --init --recursive --depth 1 --jobs "$JOBS"
@@ -66,6 +66,7 @@ jobs:
           git -C rexglue-sdk/thirdparty/sdl3 apply "$GITHUB_WORKSPACE/sdl3-gtav.patch"
           git -C rexglue-sdk/thirdparty/FFmpeg apply "$GITHUB_WORKSPACE/ffmpeg-gtav.patch"
           git -C thirdparty/plume apply "$GITHUB_WORKSPACE/plume-gtav.patch"
+          git -C thirdparty/plume apply "$GITHUB_WORKSPACE/plume-gtav-residency.patch"
 
       - name: Build ReXGlue SDK for Android
         shell: bash

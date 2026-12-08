@@ -8,6 +8,7 @@
 #include "touch_controls.h"
 
 #include "menu.h"
+#include "renderer.h"
 
 #include <SDL3/SDL.h>
 #include <imgui.h>
@@ -17,10 +18,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -136,6 +139,14 @@ bool OnEvent(void*, SDL_Event* e) {
   if (w <= 0 || h <= 0) return true;
   float x = e->tfinger.x * w, y = e->tfinger.y * h;
   std::lock_guard lock(g_mutex);
+  // Four fingers down at once: save the last frames (--gtav_native_replay), for glitches that are
+  // gone before the menu could be opened.
+  static std::unordered_set<SDL_FingerID> down;
+  if (e->type == SDL_EVENT_FINGER_DOWN) {
+    if (down.insert(e->tfinger.fingerID).second && down.size() == 4) RequestCapture();
+  } else if (e->type == SDL_EVENT_FINGER_UP || e->type == SDL_EVENT_FINGER_CANCELED) {
+    down.erase(e->tfinger.fingerID);
+  }
   if (e->type == SDL_EVENT_FINGER_DOWN) {
     Finger f;
     f.owner = Hit(x, y, w, h);
@@ -167,6 +178,13 @@ int16_t Axis(float v) {
   return int16_t(std::lround(v * 32767.0f));
 }
 
+// Debug command "pad <hex buttons> <ms>" (pc_controls.cpp): buttons held through this device.
+std::atomic<uint32_t> g_debug_buttons{0};
+std::atomic<int64_t> g_debug_until{0};
+int64_t NowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 void Fill(X_INPUT_GAMEPAD* pad) {
   float h = g_h.load();
   if (menu::IsOpen()) {
@@ -192,6 +210,7 @@ void Fill(X_INPUT_GAMEPAD* pad) {
       else rx = dx, ry = dy;
     }
   }
+  if (NowMs() < g_debug_until.load()) buttons |= uint16_t(g_debug_buttons.load());
   pad->buttons = buttons;
   pad->left_trigger = lt;
   pad->right_trigger = rt;
@@ -257,6 +276,12 @@ class TouchDriver final : public InputDriver {
 };
 
 }  // namespace
+
+void DebugPress(uint16_t buttons, int ms) {
+  g_debug_buttons = buttons;
+  g_debug_until = NowMs() + ms;
+  g_packet.fetch_add(1);
+}
 
 std::unique_ptr<rex::input::InputDriver> CreateDriver() { return std::make_unique<TouchDriver>(); }
 

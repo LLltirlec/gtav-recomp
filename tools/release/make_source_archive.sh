@@ -44,7 +44,7 @@ rexglue-sdk/   ReXGlue SDK $(git -C "$sdk" describe --tags --always) ($(git -C "
                at the commit the release was built from. Apply gtav-recomp/rexglue-sdk-gtav-linux.patch
                (all platforms) before building: git apply ../gtav-recomp/rexglue-sdk-gtav-linux.patch
 XenosRecomp/   $(git -C "$xr" rev-parse --short HEAD) + submodules; apply gtav-recomp/xenosrecomp-gtav.patch
-plume/         $(git -C "$plume" rev-parse --short HEAD); apply gtav-recomp/plume-gtav.patch
+plume/         $(git -C "$plume" rev-parse --short HEAD); apply gtav-recomp/plume-gtav.patch and gtav-recomp/plume-gtav-residency.patch
 
 FFmpeg (rexglue-sdk/thirdparty/FFmpeg, LGPL-2.1-or-later; FFmpeg's GPL parts are not enabled
 by the SDK's build) is linked statically into rexruntimerd.dll (Linux: librexruntime.so, macOS:

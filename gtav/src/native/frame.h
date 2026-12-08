@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <vector>
 
 namespace gtav::native {
@@ -35,6 +36,7 @@ struct StreamBinding {
   uint32_t size = 0;     // bytes, from the vertex buffer's fetch constant
   uint32_t offset = 0, stride = 0;
   uint32_t endian = 0;   // fetch constant endian mode (xenos::Endian)
+  uint32_t sample = 0;   // CaptureSample of [address, address + size) at the D3D call
 };
 
 struct GeometrySource {
@@ -52,6 +54,18 @@ struct TextureSource {
   uint64_t identity = 0, sample = 0;
   uint32_t object = 0;
 };
+// A small fingerprint of a buffer (16 runs of 16 bytes), taken at the D3D call and again when the
+// renderer is about to replace a buffer that had been stable: unequal means the game rewrote that
+// memory after issuing the draw (ValidateBuffer).
+inline uint32_t CaptureSample(const uint8_t* p, uint32_t size) {
+  uint32_t h = 2166136261u ^ size;
+  if (!p) return h;
+  for (uint32_t k = 0; k < 16; k++) {
+    const uint32_t at = uint32_t(uint64_t(size) * k / 16);
+    for (uint32_t b = 0; b < 16 && at + b < size; b++) h = (h ^ p[at + b]) * 16777619u;
+  }
+  return h;
+}
 
 enum class CommandKind : uint8_t { kDraw, kClear, kResolve, kQuery };
 
@@ -64,6 +78,7 @@ struct DrawCommand {
   int32_t base_vertex = 0;
   uint32_t start = 0, count = 0;
   uint32_t index_address = 0, index_size = 0;  // guest physical, bytes
+  uint32_t index_sample = 0;                   // CaptureSample of the index buffer at the D3D call
   // BeginVertices/EndVertices draws: stream 0 is CPU-written data copied into the arena.
   uint32_t inline_vertices = 0, inline_size = 0;
   // BeginIndexedVertices draws: the CPU-written indices, copied into the arena as well.
@@ -88,6 +103,7 @@ struct DrawCommand {
   // arena at the D3D call (snap_index holds indices [start, start + count)).
   uint32_t snap_first = 0, snap_vertices = 0;  // vertices [snap_first, snap_first + snap_vertices)
   uint32_t snap_stream[kMaxStreams] = {};
+  uint32_t snap_stream_bytes[kMaxStreams] = {};  // bytes copied of each (from vertex snap_first)
   uint32_t snap_index = 0, snap_index_size = 0;
 };
 
@@ -182,12 +198,21 @@ class ByteArena {
   uint8_t* data() { return buf_.get(); }
   const uint8_t* data() const { return buf_.get(); }
   size_t size() const { return size_; }
+  size_t capacity() const { return cap_; }
   void clear() { size_ = 0; }
   void Shrink(size_t n) { size_ -= std::min(n, size_); }
   uint8_t* Grow(size_t n) {
+    uint8_t* p = TryGrow(n);
+    if (!p) throw std::bad_alloc();
+    return p;
+  }
+  // nullptr when the larger buffer cannot be had (iPhone: a free account's address space runs out
+  // of room for one contiguous block long before memory does); the arena is then unchanged.
+  uint8_t* TryGrow(size_t n) {
     if (size_ + n > cap_) {
       size_t cap = std::max(size_ + n, cap_ ? cap_ * 2 : std::max(size_t(4) << 20, g_arena_peak.load()));
-      auto buf = std::make_unique_for_overwrite<uint8_t[]>(cap);
+      std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[cap]);
+      if (!buf) return nullptr;
       if (size_) std::memcpy(buf.get(), buf_.get(), size_);
       g_arena_grows++, g_arena_grow_bytes += size_;
       buf_ = std::move(buf);

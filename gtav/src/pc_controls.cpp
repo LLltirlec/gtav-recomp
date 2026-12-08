@@ -13,6 +13,7 @@
 // (old-gen); handlers from the registration calls to sub_835253D0.
 
 #include "pc_controls.h"
+#include "native/safe_read.h"
 #include "bug_report.h"
 
 #include <rex/cvar.h>
@@ -33,6 +34,7 @@
 #endif
 
 #include <array>
+#include <unordered_map>
 #include <sstream>
 #include <cstdlib>
 #include <map>
@@ -90,6 +92,15 @@ REXCVAR_DEFINE_BOOL(gtav_trace_cutscene_audio, false, "GTAV",
 REXCVAR_DEFINE_BOOL(gtav_debug_commands, false, "GTAV",
                     "Test hook: <exe>/logs/native_cmd is run on the script thread once per second "
                     "('kill' = SET_ENTITY_HEALTH(player, 0)) and deleted");
+
+REXCVAR_DEFINE_DOUBLE(gtav_lod_scale, 1.0, "GTAV",
+                      "Level-of-detail distance scale: detailed models and props kept this many times further "
+                      "out (1: the Xbox's)");
+REXCVAR_DEFINE_DOUBLE(gtav_shadow_cascade_scale, 1.0, "GTAV",
+                      "Sun shadow cascades: their reach around the player scaled (1: the Xbox's)");
+REXCVAR_DEFINE_DOUBLE(gtav_shadow_split_weight, -1.0, "GTAV",
+                      "Sun shadow cascades: how their distances are spread, 0 even .. 1 bunched near the camera "
+                      "(-1: the game's)");
 
 namespace {
 
@@ -302,6 +313,38 @@ void CallVector(PPCContext& ctx, uint8_t* base, Handler fn, std::initializer_lis
   ctx = saved;
 }
 
+// A handler gtav_game doesn't export, by guest address: from the recompiled code's function
+// table (after the image, 8 bytes per 4-byte instruction, as REX_LOOKUP_FUNC in gtav_pch.h).
+Handler At(uint8_t* base, uint32_t address) {
+  constexpr uint64_t kTable = 0x82000000ull + 0x1F50000ull, kCodeBase = 0x82210000ull;
+  return *reinterpret_cast<Handler*>(base + kTable + (address - kCodeBase) * 2);
+}
+// A script command by name, from the native table: nodes of [next][7 handlers][count][7 hashes],
+// old-gen hash = joaat of the lower-case name. 0 when not found. Searched once per name.
+uint32_t NativeByName(uint8_t* base, std::string_view name) {
+  static std::unordered_map<uint32_t, uint32_t> cache;
+  const uint32_t want = Joaat(name);
+  if (const auto it = cache.find(want); it != cache.end()) return it->second;
+  uint32_t found = 0;
+  std::vector<uint8_t> chunk(1u << 20);
+  for (uint64_t a = 0x40000000; a < 0x100000000ull && !found; a += chunk.size()) {
+    if (a >= 0x80000000ull && a < 0x82000000ull) continue;
+    if (!gtav::native::SafeReadMemory(chunk.data(), base + a, chunk.size())) continue;
+    for (size_t o = 0; o + 4 <= chunk.size() && !found; o += 4) {
+      const uint32_t v = uint32_t(chunk[o]) << 24 | uint32_t(chunk[o + 1]) << 16 | uint32_t(chunk[o + 2]) << 8 | chunk[o + 3];
+      if (v != want) continue;
+      const uint32_t at = uint32_t(a + o);
+      for (uint32_t i = 0; i < 7 && !found; i++) {
+        const uint32_t node = at - 0x24 - 4 * i, count = Load32(base, node + 0x20);
+        const uint32_t handler = Load32(base, node + 4 + 4 * i);
+        if (i < count && count <= 7 && handler >= 0x82210000 && handler < 0x83F50000) found = handler;
+      }
+    }
+  }
+  cache[want] = found;
+  return found;
+}
+
 // A script name for the next Call: written into the same scratch area, past Call's own use.
 uint32_t ScratchString(PPCContext& ctx, uint8_t* base, const std::string& text) {
   const uint32_t sp = (ctx.r1.u32 - 512) & ~15u;
@@ -413,6 +456,25 @@ void Select(PPCContext& ctx, uint8_t* base, uint32_t ped, int request) {
 }
 
 }  // namespace
+
+// Draw distances (live): the level-of-detail scale and the sun's shadow cascades, applied every frame
+// from the frame limiter's hook (the LOD override lasts a frame; scripts and cutscenes reset the
+// cascades).
+void ApplyDrawDistances(PPCContext& ctx, uint8_t* base) {
+  const auto F = [](double v) { return std::bit_cast<uint32_t>(float(v)); };
+  if (const double lod = REXCVAR_GET(gtav_lod_scale); lod != 1.0 && lod > 0.0) {
+    static const uint32_t fn = NativeByName(base, "override_lodscale_this_frame");
+    if (fn) Call(ctx, base, At(base, fn), {F(lod)});
+  }
+  if (const double bounds = REXCVAR_GET(gtav_shadow_cascade_scale); bounds != 1.0 && bounds > 0.0) {
+    static const uint32_t fn = NativeByName(base, "cascade_shadows_set_cascade_bounds_scale");
+    if (fn) Call(ctx, base, At(base, fn), {F(bounds)});
+  }
+  if (const double weight = REXCVAR_GET(gtav_shadow_split_weight); weight >= 0.0) {
+    static const uint32_t fn = NativeByName(base, "cascade_shadows_set_split_z_exp_weight");
+    if (fn) Call(ctx, base, At(base, fn), {F(weight)});
+  }
+}
 
 REX_HOOK_RAW(sub_82CE9CA8) {
   const uint32_t call = ctx.r3.u32;

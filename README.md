@@ -218,7 +218,7 @@ only the first time it appears. Phones throttle when hot: play unplugged, or out
 
 The release is built from this repository plus three upstream trees with our patches:
 `rexglue-sdk-gtav-linux.patch` (ReXGlue SDK v0.10.0, all platforms), `xenosrecomp-gtav.patch`
-(XenosRecomp), `plume-gtav.patch` (plume). Each release attaches a source archive with everything at
+(XenosRecomp), `plume-gtav.patch` and `plume-gtav-residency.patch` (Plume, in that order). Each release attaches a source archive with everything at
 the exact commits used. Platform notes:
 
 - Release process, clean-room rules and taint scanning: [`docs/RELEASE_CLEANROOM.md`](docs/RELEASE_CLEANROOM.md)

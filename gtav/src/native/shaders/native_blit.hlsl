@@ -20,8 +20,130 @@ void VSMain(uint id : SV_VertexID, out float4 position : SV_Position, out float2
     position = float4(uv * 2.0 - 1.0, 0.0, 1.0);  // Vulkan: y = -1 is the top of the target
 }
 
+// Present (Mode bits; 0 for the other blits):
+// 1: Xbox 360 TV look. The Xbox drove TVs (gamma ~2.5, video black level) and GTA V was graded on
+//    them; shown on a computer or phone screen as is (gamma 2.2) the picture is washed out: lifted
+//    blacks and shadows, pale colours, a little cool. Measured against an Xbox 360 capture (day and
+//    night, 12-03): black at 14/255, then gamma 1.16, warmer white balance.
+// 2: Auto HDR into an extended linear sRGB swap chain (1.0 = the screen's SDR white). Scale: the
+//    brightest value to use (the screen's EDR headroom, capped). Highlights (the sun, lights, neon,
+//    reflections) are expanded towards it, mid-tones, shadows and lit surfaces stay as in SDR. SourceMinusDest.x:
+//    the frame without its HUD (0: none), whose difference from the frame marks the HUD, which is
+//    kept at SDR white.
+// The sRGB curve, as the screen decodes an SDR picture: Auto HDR must give dark pixels the same
+// light (a plain 2.2 power made near-black up to ~9x darker than in SDR: crushed shadows).
+float3 SrgbToLinear(float3 c) {
+    c = saturate(c);
+    return lerp(pow((c + 0.055) / 1.055, 2.4), c / 12.92, step(c, 0.04045));
+}
+
+float3 TvLook(float3 c) {
+    c = pow(saturate((c - 0.054) / (1.0 - 0.054)), 1.16);
+    return saturate(c * float3(1.033, 0.991, 0.976));
+}
+
+// 4: Snapdragon Game Super Resolution 1 (GSR 1), the upscale to the size the frame is shown at:
+// Qualcomm's single-pass spatial upscaler (snapdragon-gsr, sgsr/v1, the 2025 edge-direction
+// variant; BSD-3-Clause, Copyright (c) 2025 Qualcomm Innovation Center, Inc.). A 12-tap Lanczos-like
+// filter on green as luma, steered along the local edge, its change added to the bilinear colour;
+// flat areas keep the bilinear sample (no extra work there).
+float GsrLanczos2(float x) {
+    float wA = x - 4.0;
+    float wB = x * wA - wA;
+    wA *= wA;
+    return wB * wA;
+}
+float2 GsrWeightY(float dx, float dy, float c, float3 data) {
+    float std = data.x;
+    float2 dir = data.yz;
+    float edgeDis = dx * dir.y + dy * dir.x;
+    float x = (dx * dx + dy * dy) + (edgeDis * edgeDis) * (saturate(c * c * std) * 0.7 - 1.0);
+    float w = GsrLanczos2(x);
+    return float2(w, w * c);
+}
+float2 GsrEdgeDirection(float4 left, float4 right) {
+    float RxLz = right.x - left.z;
+    float RwLy = right.w - left.y;
+    float2 delta = float2(RxLz + RwLy, RxLz - RwLy);
+    float lengthInv = rsqrt(delta.x * delta.x + 3.075740e-05 + delta.y * delta.y);
+    return delta * lengthInv;
+}
+float3 Gsr(Texture2D<float4> tex, SamplerState s, float2 uv) {
+    const float kEdgeThreshold = 8.0 / 255.0, kEdgeSharpness = 2.0;
+    float4 color = float4(tex.SampleLevel(s, uv, 0).rgb, 0.0);
+    float width, height;
+    tex.GetDimensions(width, height);
+    float4 con = float4(1.0 / width, 1.0 / height, width, height);
+    float2 imgCoord = uv * con.zw + float2(-0.5, 0.5);
+    float2 imgCoordPixel = floor(imgCoord);
+    float2 coord = imgCoordPixel * con.xy;
+    float2 pl = imgCoord - imgCoordPixel;
+    float4 left = tex.GatherGreen(s, coord);
+    float edgeVote = abs(left.z - left.y) + abs(color.g - left.y) + abs(color.g - left.z);
+    if (edgeVote > kEdgeThreshold) {
+        coord.x += con.x;
+        float4 right = tex.GatherGreen(s, coord + float2(con.x, 0.0));
+        float4 upDown;
+        upDown.xy = tex.GatherGreen(s, coord + float2(0.0, -con.y)).wz;
+        upDown.zw = tex.GatherGreen(s, coord + float2(0.0, con.y)).yx;
+        float mean = (left.y + left.z + right.x + right.w) * 0.25;
+        left -= mean;
+        right -= mean;
+        upDown -= mean;
+        color.w = color.g - mean;
+        float sum = abs(left.x) + abs(left.y) + abs(left.z) + abs(left.w) + abs(right.x) + abs(right.y) +
+                    abs(right.z) + abs(right.w) + abs(upDown.x) + abs(upDown.y) + abs(upDown.z) + abs(upDown.w);
+        float sumMean = 1.014185e+01 / sum;
+        float3 data = float3(sumMean * sumMean, GsrEdgeDirection(left, right));
+        float2 aWY = GsrWeightY(pl.x, pl.y + 1.0, upDown.x, data);
+        aWY += GsrWeightY(pl.x - 1.0, pl.y + 1.0, upDown.y, data);
+        aWY += GsrWeightY(pl.x - 1.0, pl.y - 2.0, upDown.z, data);
+        aWY += GsrWeightY(pl.x, pl.y - 2.0, upDown.w, data);
+        aWY += GsrWeightY(pl.x + 1.0, pl.y - 1.0, left.x, data);
+        aWY += GsrWeightY(pl.x, pl.y - 1.0, left.y, data);
+        aWY += GsrWeightY(pl.x, pl.y, left.z, data);
+        aWY += GsrWeightY(pl.x + 1.0, pl.y, left.w, data);
+        aWY += GsrWeightY(pl.x - 1.0, pl.y - 1.0, right.x, data);
+        aWY += GsrWeightY(pl.x - 2.0, pl.y - 1.0, right.y, data);
+        aWY += GsrWeightY(pl.x - 2.0, pl.y, right.z, data);
+        aWY += GsrWeightY(pl.x - 1.0, pl.y, right.w, data);
+        float finalY = aWY.y / aWY.x;
+        float maxY = max(max(left.y, left.z), max(right.x, right.w));
+        float minY = min(min(left.y, left.z), min(right.x, right.w));
+        float deltaY = clamp(kEdgeSharpness * finalY, minY, maxY) - color.w;
+        deltaY = clamp(deltaY, -23.0 / 255.0, 23.0 / 255.0);  // (smooths high-contrast input)
+        if (isfinite(deltaY)) color.rgb = saturate(color.rgb + deltaY);
+    }
+    return color.rgb;
+}
+
 float4 PSMain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
-    return float4(g_Textures[g_Push.TextureIndex].SampleLevel(g_Samplers[g_Push.SamplerIndex], uv, 0).rgb, 1.0);
+    float3 c = (g_Push.Mode & 4) ? Gsr(g_Textures[g_Push.TextureIndex], g_Samplers[g_Push.SamplerIndex], uv)
+                                 : g_Textures[g_Push.TextureIndex].SampleLevel(g_Samplers[g_Push.SamplerIndex], uv, 0).rgb;
+    if (g_Push.Mode & 1) c = TvLook(c);
+    if (g_Push.Mode & 2) {
+        float3 sdr = SrgbToLinear(c);
+        float hud = 0.0;
+        if (g_Push.SourceMinusDest.x != 0) {
+            float3 scene = g_Textures[g_Push.SourceMinusDest.x].SampleLevel(g_Samplers[g_Push.SamplerIndex], uv, 0).rgb;
+            if (g_Push.Mode & 1) scene = TvLook(scene);
+            float3 d = abs(saturate(c) - saturate(scene));
+            hud = saturate(max(d.r, max(d.g, d.b)) * 12.0 - 0.25);
+        }
+        // By the brightest channel, not luminance: a yellow sun, red tail lights and neon are as
+        // bright as white for this (by luminance, pale pavement went brighter than the sun). Gain 1
+        // up to the knee (55% of SDR white, linear: lit walls, pavement and sky stay as in SDR),
+        // then steeply up to the peak at full brightness. The colour is scaled as a whole: hue and
+        // saturation are kept.
+        float m = max(sdr.r, max(sdr.g, sdr.b));
+        const float kKnee = 0.55;
+        float t = saturate((m - kKnee) / (1.0 - kKnee));
+        t *= t;
+        float gain = 1.0 + (max(g_Push.Scale, 1.0) - 1.0) * t * t;
+        float3 hdr = sdr * gain;
+        return float4(lerp(hdr, sdr, hud), 1.0);
+    }
+    return float4(c, 1.0);
 }
 
 // Depth resolve: copy depth texels (depth-aspect view of the depth target) into an R32_FLOAT
@@ -117,7 +239,9 @@ float4 PSDigits(float4 position : SV_Position) : SV_Target {
               ((s & 0x04) && Segment(c, float4(11, 12, 14, 22))) || ((s & 0x08) && Segment(c, float4(2, 21, 12, 24))) ||
               ((s & 0x10) && Segment(c, float4(0, 12, 3, 22))) || ((s & 0x20) && Segment(c, float4(0, 2, 3, 12))) ||
               ((s & 0x40) && Segment(c, float4(2, 10.5, 12, 13.5)));
-    return on ? float4(0.2, 1.0, 0.3, 1.0) : float4(0.0, 0.0, 0.0, 0.6);
+    float4 color = on ? float4(0.2, 1.0, 0.3, 1.0) : float4(0.0, 0.0, 0.0, 0.6);
+    if (g_Push.Mode & 4) color.rgb = SrgbToLinear(color.rgb);  // linear output (Auto HDR)
+    return color;
 }
 
 // Tree-orb diagnostic (F11 "flat" modes): replaces a guest pixel shader with magenta in RT0, no
@@ -168,5 +292,8 @@ float4 PSAmbientFill(float4 position : SV_Position) : SV_Target {
                                                                    uv + float2(x, y) * 0.5 / size, 0).rgb;
             weight += w;
         }
-    return float4(sum / weight * g_Push.Scale, 1.0);
+    float3 c = sum / weight;
+    if (g_Push.Mode & 1) c = TvLook(c);
+    if (g_Push.Mode & 4) c = SrgbToLinear(c);  // linear output (Auto HDR)
+    return float4(c * g_Push.Scale, 1.0);
 }

@@ -19,6 +19,12 @@
 #include <vector>
 #include <algorithm>
 #include <rex/cvar.h>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <os/proc.h>
+#endif
+#endif
 #include <rex/kernel.h>
 #include <rex/logging.h>
 #include <rex/system.h>
@@ -27,6 +33,8 @@
 #include <xxhash.h>
 
 #include "safe_read.h"
+#include "draw_guard.h"
+#include "../linux_threads.h"
 #ifndef _WIN32
 #include <unistd.h>
 #if defined(__APPLE__)
@@ -64,6 +72,9 @@ static uint64_t MetalAllocatedBytes() {
 #include <string>
 
 REXCVAR_DECLARE(std::string, gtav_native);
+REXCVAR_DEFINE_BOOL(gtav_native_sample_memo, true, "GTAV",
+                    "Native renderer: a buffer's change fingerprint taken once a frame (reused while no write "
+                    "reached it)");
 REXCVAR_DEFINE_BOOL(gtav_native_snapshot_draws, false, "GTAV",
                     "Copy every draw's vertex and index data at the D3D call instead of reading guest "
                     "memory when the frame is recorded");
@@ -84,7 +95,12 @@ REXCVAR_DEFINE_INT32(gtav_native_fence_lag, 0, "GTAV",
 // one-frame exploded geometry, black ground and sky (ow2: ~5 per 1000 frames, 2 in 21000 with the
 // wait, same fps). Android's renderer runs behind the same way (record ~25 ms a frame). Linux
 // keeps the copies.
-#if defined(__APPLE__) || defined(__ANDROID__)
+// Not on the iPhone (12-03): its slower recording kept the command processor at the fences ~30 ms a
+// frame, and opening the pause menu then crashed in the game's Scaleform code (a half-built menu
+// object, 12-02 and 12-03) or spun forever. The draw guard keeps the fenced draws' data there.
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#define GTAV_FENCE_WAIT_DEFAULT false
+#elif defined(__APPLE__) || defined(__ANDROID__)
 #define GTAV_FENCE_WAIT_DEFAULT true
 #else
 #define GTAV_FENCE_WAIT_DEFAULT false
@@ -101,13 +117,33 @@ REXCVAR_DEFINE_BOOL(gtav_native_fence_wait, GTAV_FENCE_WAIT_DEFAULT, "GTAV",
 REXCVAR_DEFINE_INT32(gtav_native_fence_wait_ms, GTAV_FENCE_WAIT_MS_DEFAULT, "GTAV",
                      "Longest wait of the command processor at a GPU fence for the renderer (then it copies, "
                      "or gives up for the frame being recorded; Mac: stalls past 100 ms left one-frame slabs)");
+// The copies are made for the frame the game is still building, when it waits on a fence before
+// its Swap; with a slow renderer that came in bursts of 160-310 MB of vertex data per 300 frames,
+// and the iPhone 13 mini's CPU memory jumped by 250-420 MB within a second at those bursts
+// (11-27: memory warnings at 464 MB left, and one run ended there with no report). Past this
+// many MB held in copies, a draw is not copied: the renderer reads its guest memory as Linux
+// always does (a one-frame wrong mesh at worst, against the app being closed).
+// iPhone: half of the memory iOS still gives the app (os_proc_available_memory), at least 96 MB.
+// A fixed 96 MB (iPhone 13 mini) left 1,099 draws uncopied in an iPhone 17's startup burst, each a
+// one-frame stretched mesh, with 1.7 GB still free; the jetsam limit is what must not be reached.
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#define GTAV_FENCE_COPY_BUDGET_MB -1
+#else
+#define GTAV_FENCE_COPY_BUDGET_MB 0
+#endif
+REXCVAR_DEFINE_INT32(gtav_native_fence_copy_budget_mb, GTAV_FENCE_COPY_BUDGET_MB, "GTAV",
+                     "Most MB of memory held for fence copies at once; past it draws are not copied (0: no limit, "
+                     "-1: half the memory iOS still gives the app, at least 96)");
 REXCVAR_DEFINE_BOOL(gtav_native_fence_wait_draw, false, "GTAV",
                     "Experiment, with --gtav_native_fence_wait: wait only until the draw before the fence is "
                     "recorded, not its whole frame (the command processor then reaches the fences of the frame "
                     "still being built and copies ~3x more draw data: no gain measured, Mac swapping)");
 REXCVAR_DEFINE_BOOL(gtav_native_fence_copy, true, "GTAV",
-                    "Copy a draw's vertex and index data when the GPU fence after it is reached before the "
-                    "frame was recorded (the game may reuse that memory from then on)");
+                    "Keep a draw's vertex and index data when the GPU fence after it is reached before the "
+                    "frame was recorded (the game may reuse that memory from then on): through the draw guard "
+                    "when it is on, else copied");
+REXCVAR_DEFINE_BOOL(gtav_native_fence_copy_with_guard, false, "GTAV",
+                    "Copy fenced draws' data even with the draw guard on (as before 12-03; A/B comparisons)");
 REXCVAR_DEFINE_BOOL(gtav_native_check_draw_data, false, "GTAV",
                     "Hash every draw's vertex and index data at capture and again at record time, and log how "
                     "many draws the game rewrote in between (diagnostic; costs ~40% of both threads)");
@@ -638,12 +674,16 @@ static void SnapshotDrawData(DrawCommand& d, ByteArena& arena, uint32_t streams)
   const size_t before = arena.size();
   auto discard = [&] {
     d.snap_index_size = 0;
+    std::fill_n(d.snap_stream_bytes, kMaxStreams, 0);
     arena.Shrink(arena.size() - before);
   };
-  auto push = [&](const uint8_t* data, uint32_t size) {
-    uint32_t offset = uint32_t(arena.size());
-    std::memcpy(arena.Grow(size), data, size);
-    return offset;
+  auto push = [&](const uint8_t* data, uint32_t size, uint32_t& offset) {
+    if (arena.size() + size >= FramePacket::kFenceBit) return false;
+    offset = uint32_t(arena.size());
+    uint8_t* dest = arena.TryGrow(size);
+    if (!dest) return false;
+    std::memcpy(dest, data, size);
+    return true;
   };
   int64_t first = d.start, last = first + d.count;  // vertices [first, last)
   if (d.indexed) {
@@ -651,7 +691,10 @@ static void SnapshotDrawData(DrawCommand& d, ByteArena& arena, uint32_t streams)
     const uint8_t* ip = d.index_address ? mem->TranslatePhysical(d.index_address) : nullptr;
     if (!ip || uint64_t(last) * isz > d.index_size) return;
     d.snap_index_size = d.count * isz;
-    d.snap_index = push(ip + size_t(d.start) * isz, d.snap_index_size);
+    if (!push(ip + size_t(d.start) * isz, d.snap_index_size, d.snap_index)) {
+      discard();
+      return;
+    }
     // Scan the stored indices themselves so the vertex window matches what the GPU will draw.
     ip = arena.data() + d.snap_index;
     first = int64_t{1} << 32;
@@ -681,7 +724,12 @@ static void SnapshotDrawData(DrawCommand& d, ByteArena& arena, uint32_t streams)
       return;
     }
     const uint64_t start = uint64_t(first) * sb.stride + sb.offset;
-    d.snap_stream[s] = push(source + start, uint32_t(last - first) * sb.stride);
+    const uint64_t bytes = uint64_t(last - first) * sb.stride;
+    if (bytes >= FramePacket::kFenceBit || !push(source + start, uint32_t(bytes), d.snap_stream[s])) {
+      discard();
+      return;
+    }
+    d.snap_stream_bytes[s] = uint32_t(bytes);
   }
   d.snap_first = uint32_t(first);
   d.snap_vertices = uint32_t(last - first);
@@ -737,7 +785,7 @@ static std::atomic<uint32_t> g_fence_address{0};  // guest physical, where the G
 static constexpr uint32_t kDevFence = 11036;      // next fence value (InsertFence 8380E440)
 static constexpr uint32_t kDevFenceDone = 11024;  // -> where the GPU writes the completed fence
 static struct {
-  uint64_t copies = 0, rejected = 0, relocated = 0, bytes = 0, waits = 0, wait_timeouts = 0;
+  uint64_t copies = 0, rejected = 0, over_budget = 0, relocated = 0, bytes = 0, waits = 0, wait_timeouts = 0;
   double wait_ms = 0;
 } g_copy_stats;
 
@@ -831,6 +879,41 @@ static void FenceReached(uint32_t value) {
     }
   copy:
     // Inline draws already own their vertices and indices. Their fences still protect textures.
+    if (!p.is_inline && draw_guard::Enabled() && !REXCVAR_GET(gtav_native_fence_copy_with_guard)) {
+      for (const auto& sb : p.streams)
+        if (sb.address && sb.size) draw_guard::Fenced(sb.address, sb.size, p.frame, p.draw);
+      if (p.indexed && p.index_address) draw_guard::Fenced(p.index_address, p.index_size, p.frame, p.draw);
+      g_pending_copies.pop_front();
+      continue;
+    }
+    int budget_mb = REXCVAR_GET(gtav_native_fence_copy_budget_mb);
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    if (budget_mb < 0) {  // half of what is available, in MB, read at most every 50 ms
+      static int available_half_mb = 96;
+      static auto read_at = std::chrono::steady_clock::time_point{};
+      if (const auto now = std::chrono::steady_clock::now(); now >= read_at) {
+        // At most 256 MB: past that the arenas' blocks (each doubles when it fills) stopped fitting
+        // in the address space and a copy's allocation failed (12-02, a crash while driving).
+        available_half_mb = std::clamp<int>(int(os_proc_available_memory() >> 21), 96, 256);
+        read_at = now + std::chrono::milliseconds(50);
+      }
+      budget_mb = available_half_mb;
+    }
+#endif
+    if (budget_mb > 0) {
+      // Memory held, not bytes used (a few frames at most). An arena doubles when it fills, so this
+      // frame's arena past half full counts at its next size: with 96 MB no arena passes 64 MB.
+      size_t held = 0;
+      for (const auto& [frame, arena] : g_fence_arenas) {
+        held += arena.capacity();
+        if (frame == p.frame && arena.size() > arena.capacity() / 2) held += arena.capacity();
+      }
+      if (held > (size_t(budget_mb) << 20)) {
+        g_copy_stats.over_budget++;
+        g_pending_copies.pop_front();
+        continue;
+      }
+    }
     if (!p.is_inline) {
       FenceCopy c;
       c.declared_streams = p.declared_streams;
@@ -894,7 +977,10 @@ void ApplyFenceCopies(FramePacket& f) {
       continue;
     d.snap_first = copy.snap_first;
     d.snap_vertices = copy.snap_vertices;
-    for (uint32_t s = 0; s < kMaxStreams; s++) d.snap_stream[s] = copy.snap_stream[s] | kFenceBit;
+    for (uint32_t s = 0; s < kMaxStreams; s++) {
+      d.snap_stream[s] = copy.snap_stream[s] | kFenceBit;
+      d.snap_stream_bytes[s] = copy.snap_stream_bytes[s];
+    }
     d.snap_index = copy.snap_index | kFenceBit;
     d.snap_index_size = copy.snap_index_size;
   }
@@ -903,14 +989,14 @@ void ApplyFenceCopies(FramePacket& f) {
 void DrawsRecorded(uint32_t count) { g_recorded_draws.store(count, std::memory_order_release); }
 
 void FenceCopiesRecorded(uint64_t frame) {
+  draw_guard::Recorded(frame);  // its guest memory has been read
   {
     std::lock_guard lock(g_copy_mutex);
     g_recording = ~0ull;
     g_copy_floor = frame + 1;
     DrainIncomingCopies();
     while (!g_pending_copies.empty() && g_pending_copies.front().frame <= frame) g_pending_copies.pop_front();
-#if defined(__APPLE__)
-#if TARGET_OS_IPHONE
+#if defined(__APPLE__) && TARGET_OS_IPHONE
     static const char* kThermal[] = {"nominal", "fair", "serious", "critical"};
     static int last_thermal = -1;
     static auto next_thermal_log = std::chrono::steady_clock::time_point{};
@@ -925,7 +1011,14 @@ void FenceCopiesRecorded(uint64_t frame) {
       }
     }
 #endif
+#if defined(__APPLE__)
+    // (a Mac logs it every 100 s: TASK_VM_INFO walks the whole VM map, the guest's 4 GB of mappings
+    // among it, and cost a frame's worth of time every 120 frames: a hitch every 1.7 s at 72 fps)
+#if TARGET_OS_IPHONE
     if (frame % 120 == 0) {
+#else
+    if (frame % 7200 == 0) {
+#endif
       // phys_footprint is what jetsam counts; os_proc_available_memory is the headroom left (iOS).
       task_vm_info_data_t vm{};
       mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
@@ -949,9 +1042,9 @@ void FenceCopiesRecorded(uint64_t frame) {
     if (frame % 300 == 0) {
       auto& st = g_copy_stats;
       REXLOG_INFO("[native] fence copies per 300 frames: {} draws ({} KB, {} relocated), GPU waited for the renderer {} times "
-                  "({:.1f} ms, {} timeouts), {} queued, {} rejected; packet arenas grew {} times ({} MB moved)",
+                  "({:.1f} ms, {} timeouts), {} queued, {} rejected, {} over budget; packet arenas grew {} times ({} MB moved)",
                   st.copies, st.bytes / 1024, st.relocated, st.waits, st.wait_ms, st.wait_timeouts,
-                  g_pending_copies.size(), st.rejected,
+                  g_pending_copies.size(), st.rejected, st.over_budget,
                   g_arena_grows.exchange(0), g_arena_grow_bytes.exchange(0) >> 20);
       st = {};
     }
@@ -961,6 +1054,26 @@ void FenceCopiesRecorded(uint64_t frame) {
 
 // Constant bytes per kind (fetch, vs, ps): {compared, copied}, logged every 300 frames.
 static uint64_t g_copy_bytes[3][2];
+
+// CaptureSample of a buffer, once a frame per buffer (draws reuse the meshes': 3-5 draws of each
+// across the G-buffer and the shadow cascades): reused while no write fault reached its pages
+// (draw_guard protects them from its first draw on). Its 16 cache misses were ~20% of the game's
+// render thread.
+static uint32_t SampleOnce(uint32_t physical, uint32_t size) {
+  const uint8_t* p = REX_KERNEL_MEMORY()->TranslatePhysical(physical);
+  if (!REXCVAR_GET(gtav_native_sample_memo) || !draw_guard::Enabled() || size > (2u << 20)) return CaptureSample(p, size);
+  struct Entry {
+    uint32_t physical = 0, size = 0, sample = 0;
+    uint64_t frame = ~0ull, epochs = 0;
+  };
+  static thread_local std::vector<Entry> memo(4096);
+  const uint64_t frame = g_frame.load(std::memory_order_relaxed);
+  Entry& e = memo[((physical >> 4) ^ (size * 2654435761u)) & 4095];
+  const uint64_t epochs = draw_guard::WriteEpochs(physical, size);
+  if (e.physical == physical && e.size == size && e.frame == frame && e.epochs == epochs) return e.sample;
+  e = {physical, size, CaptureSample(p, size), frame, epochs};
+  return e.sample;
+}
 
 static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive, int32_t base_vertex,
                                uint32_t start, uint32_t count, bool is_inline = false) {
@@ -1114,6 +1227,13 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
       stream.size = ((word1 >> 2) & 0x00FFFFFF) * 4;
       stream.endian = word1 & 3;
     }
+  }
+  if (d.indexed && d.index_address && !d.inline_index_size) d.index_sample = SampleOnce(d.index_address, d.index_size);
+  if (draw_guard::Enabled()) {  // write-protected until the renderer has read them
+    const uint64_t frame = g_frame.load(std::memory_order_relaxed);
+    for (const auto& sb : d.streams)
+      if (sb.address && sb.size) draw_guard::Use(sb.address, sb.size, frame);
+    if (d.indexed && d.index_address && !d.inline_index_size) draw_guard::Use(d.index_address, d.index_size, frame);
   }
   for (int i = 0; i < 4; i++) d.render_targets[i] = be32(dev + d3d::kDevRenderTargets + 4 * i);
   d.depth_stencil = be32(dev + d3d::kDevDepthStencil);
@@ -1331,6 +1451,7 @@ struct QueryState {
   uint32_t issued = 0, done = 0;  // serial of the last END, and of the last published result
   uint32_t samples = 0;
   uint64_t issue_frame = 0;
+  bool sun = false;  // its bracket held the sun disc's draw (GTAV_SUN_QUERY_LOG)
 };
 std::mutex g_query_mutex;
 std::unordered_map<uint32_t, QueryState> g_queries;
@@ -1352,6 +1473,16 @@ void OnQueryIssue(uint32_t query, uint32_t flags) {
     if (!(flags & 1)) return;
     std::lock_guard lock(g_query_mutex);
     QueryState& st = g_queries[query];
+    // GTAV_SUN_QUERY_LOG=1 (diagnostic): mark the query whose bracket holds the sun disc (vs 1454EF27).
+    static const bool sun_log = std::getenv("GTAV_SUN_QUERY_LOG") != nullptr;
+    if (sun_log)
+      for (auto it = g_packet.commands.rbegin(); it != g_packet.commands.rend(); ++it) {
+        if (it->kind == CommandKind::kQuery) break;
+        if (it->kind == CommandKind::kDraw && g_packet.draws[it->index].vs_hash == 0x1454EF27092E5C24ull) {
+          st.sun = true;
+          break;
+        }
+      }
     c.serial = ++st.issued;
     st.issue_frame = g_frame.load(std::memory_order_relaxed);
     g_query_stats.issued++;
@@ -1365,7 +1496,20 @@ void PublishQueryResult(uint32_t query, uint32_t serial, uint64_t samples) {
   auto it = g_queries.find(query);
   if (it == g_queries.end() || serial < it->second.done) return;
   it->second.done = serial;
+  if (it->second.sun)
+    REXLOG_INFO("[sunq] query {:08X} #{} {} samples, guest frame {}", query, serial, samples,
+                g_frame.load(std::memory_order_relaxed));
+  // GTAV_QUERY_TRANSITIONS=1 (diagnostic): results that turn zero or non-zero, with the frame.
+  static const bool log_t = std::getenv("GTAV_QUERY_TRANSITIONS") != nullptr;
+  if (log_t && (it->second.samples == 0) != (samples == 0))
+    REXLOG_INFO("[native] query {:08X} #{} -> {} samples (was {}), guest frame {}", query, serial, samples,
+                it->second.samples, g_frame.load(std::memory_order_relaxed));
   it->second.samples = uint32_t(std::min<uint64_t>(samples, UINT32_MAX));
+  // GTAV_QUERY_LOG=1 (diagnostic): every 30th result; GTAV_QUERY_FORCE=N: report N samples.
+  static const bool log_q = std::getenv("GTAV_QUERY_LOG") != nullptr;
+  static const char* force_q = std::getenv("GTAV_QUERY_FORCE");
+  if (log_q && serial % 30 == 0) REXLOG_INFO("[native] query {:08X} #{}: {} samples", query, serial, samples);
+  if (force_q) it->second.samples = uint32_t(std::strtoul(force_q, nullptr, 10));
 }
 
 QueryOverride OverrideQueryResult(uint32_t query, uint32_t* samples) {
@@ -1542,6 +1686,7 @@ void OnCaptureSwap(uint32_t front_buffer) {
     g_buffer_stats = {0, 0, 0, 0, g_buffer_stats.frames};
   }
   uint64_t frame = g_frame.fetch_add(1, std::memory_order_relaxed);
+  draw_guard::BeginFrame(frame + 1);
   if (g_collapse.frame_bad || g_collapse.frame_good) {
     g_collapse.streak = g_collapse.frame_bad && !g_collapse.frame_good ? g_collapse.streak + 1 : 0;
     if (g_collapse.streak == 120 && !g_collapse.requested) {

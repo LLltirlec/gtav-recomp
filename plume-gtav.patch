@@ -82,17 +82,750 @@ index 1384fe9..3ff79fe 100644
  #import <AppKit/AppKit.h>
  #import <Foundation/Foundation.h>
  #import <IOKit/IOKitLib.h>
-@@ -176,3 +249,5 @@ namespace plume {
+@@ -176,3 +249,5 @@ CGFloat getScaleFactor(NSWindow *nsWindow) {
          }
      }
  }
 +
 +#endif  // TARGET_OS_IPHONE
+diff --git a/plume_metal.cpp b/plume_metal.cpp
+index 5eca601..be60185 100644
+--- a/plume_metal.cpp
++++ b/plume_metal.cpp
+@@ -15,6 +15,7 @@
+ #include <CoreFoundation/CoreFoundation.h>
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <mutex>
+ 
+ #include "plume_metal.h"
+@@ -25,6 +26,11 @@ extern "C" {
+ }
+ 
+ namespace plume {
++    // gtav: texture views Metal could not make as asked (see MetalTextureView), for the backend's log.
++    std::atomic<uint32_t> g_refusedTextureViews{0};
++    // gtav: render pipelines Metal refused on this thread (the draws using them are skipped), for the
++    // backend's log (per thread: pipelines are made on several threads at once).
++    thread_local uint32_t g_failedRenderPipelines = 0;
+     // MARK: - Constants
+ 
+     static constexpr size_t MAX_DRAWABLES = 3;
+@@ -143,15 +149,6 @@ namespace plume {
+         return clampedRect;
+     }
+ 
+-    bool viewportsEqual(const MTL::Viewport& a, const MTL::Viewport& b) {
+-        return a.originX == b.originX && a.originY == b.originY && a.width == b.width && a.height == b.height &&
+-               a.znear == b.znear && a.zfar == b.zfar;
+-    }
+-
+-    bool scissorsEqual(const MTL::ScissorRect& a, const MTL::ScissorRect& b) {
+-        return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+-    }
+-
+     // MARK: - Mapping RHI <> Metal
+ 
+     MTL::DataType mapDataType(RenderDescriptorRangeType type) {
+@@ -265,10 +262,6 @@ namespace plume {
+                     return RenderFormat::R8_SNORM;
+                 case MTL::PixelFormatR8Sint:
+                     return RenderFormat::R8_SINT;
+-                case MTL::PixelFormatB5G6R5Unorm:
+-                    return RenderFormat::B5G6R5_UNORM;
+-                case MTL::PixelFormatBGR5A1Unorm:
+-                    return RenderFormat::B5G5R5A1_UNORM;
+                 // Block compressed formats
+                 case MTL::PixelFormatBC1_RGBA:
+                     return RenderFormat::BC1_UNORM;
+@@ -414,10 +407,6 @@ namespace plume {
+                 return MTL::PixelFormatR8Snorm;
+             case RenderFormat::R8_SINT:
+                 return MTL::PixelFormatR8Sint;
+-            case RenderFormat::B5G6R5_UNORM:
+-                return MTL::PixelFormatB5G6R5Unorm;
+-            case RenderFormat::B5G5R5A1_UNORM:
+-                return MTL::PixelFormatBGR5A1Unorm;
+             // Block compressed formats
+            case RenderFormat::BC1_TYPELESS:
+                return MTL::PixelFormatBC1_RGBA;
+@@ -1110,7 +1099,9 @@ namespace plume {
+             MTL::ArgumentDescriptor *argumentDesc = MTL::ArgumentDescriptor::alloc()->init();
+             argumentDesc->setDataType(mapDataType(lastRange.type));
+             argumentDesc->setIndex(lastRange.binding);
+-            argumentDesc->setArrayLength(device->capabilities.maxTextureSize);
++            // gtav: the size the set asked for. Fixed at maxTextureSize (16,384), a heap of 32,768
++            // textures was written past the argument buffer's end once that many were cached.
++            argumentDesc->setArrayLength(desc.boundlessRangeSize ? desc.boundlessRangeSize : device->capabilities.maxTextureSize);
+ 
+             if (lastRange.type == RenderDescriptorRangeType::TEXTURE) {
+                 argumentDesc->setTextureType(MTL::TextureType2D);
+@@ -1288,6 +1279,23 @@ namespace plume {
+         return lhs == static_cast<RenderTextureDimension>(rhs);
+     }
+ 
++    // Formats Metal views each other as without MTLTextureUsagePixelFormatView: an sRGB format and its linear twin.
++    static bool SrgbPair(MTL::PixelFormat a, MTL::PixelFormat b) {
++        static const std::pair<MTL::PixelFormat, MTL::PixelFormat> kPairs[] = {
++            {MTL::PixelFormatRGBA8Unorm, MTL::PixelFormatRGBA8Unorm_sRGB},
++            {MTL::PixelFormatBGRA8Unorm, MTL::PixelFormatBGRA8Unorm_sRGB},
++            {MTL::PixelFormatR8Unorm, MTL::PixelFormatR8Unorm_sRGB},
++            {MTL::PixelFormatRG8Unorm, MTL::PixelFormatRG8Unorm_sRGB},
++            {MTL::PixelFormatBC1_RGBA, MTL::PixelFormatBC1_RGBA_sRGB},
++            {MTL::PixelFormatBC2_RGBA, MTL::PixelFormatBC2_RGBA_sRGB},
++            {MTL::PixelFormatBC3_RGBA, MTL::PixelFormatBC3_RGBA_sRGB},
++            {MTL::PixelFormatBC7_RGBAUnorm, MTL::PixelFormatBC7_RGBAUnorm_sRGB},
++        };
++        for (const auto &[x, y] : kPairs)
++            if ((a == x && b == y) || (a == y && b == x)) return true;
++        return false;
++    }
++
+     MetalTextureView::MetalTextureView(const MetalTexture *texture, const RenderTextureViewDesc &desc) {
+         assert(texture != nullptr);
+ 
+@@ -1295,14 +1303,47 @@ namespace plume {
+         this->parentTexture = texture;
+         this->desc = desc;
+ 
+-        const uint32_t mipLevels = std::min(desc.mipLevels, texture->desc.mipLevels - desc.mipSlice);
+-        const uint32_t arraySize = std::min(desc.arraySize, texture->desc.arraySize - desc.arrayIndex);
++        // gtav: views Metal would refuse throw an Objective-C exception (the game ended, 12-02 on the
++        // iPhone): the range is clamped into the texture and a format it cannot view keeps the parent's.
++        const uint32_t parentMips = std::max(1u, texture->desc.mipLevels), parentSlices = std::max(1u, texture->desc.arraySize);
++        const uint32_t mipSlice = std::min(desc.mipSlice, parentMips - 1), arrayIndex = std::min(desc.arrayIndex, parentSlices - 1);
++        const uint32_t mipLevels = std::max(1u, std::min(desc.mipLevels, parentMips - mipSlice));
++        uint32_t arraySize = std::max(1u, std::min(desc.arraySize, parentSlices - arrayIndex));
++
++        // gtav: Vulkan views a depth-stencil texture's stencil as R8_UINT and its depth as R32_FLOAT;
++        // Metal takes only the stencil view format or the depth format itself.
++        MTL::PixelFormat viewFormat = mapPixelFormat(desc.format);
++        const MTL::PixelFormat parentFormat = texture->mtl->pixelFormat();
++        if (parentFormat == MTL::PixelFormatDepth32Float_Stencil8 || parentFormat == MTL::PixelFormatDepth24Unorm_Stencil8 ||
++            parentFormat == MTL::PixelFormatDepth32Float || parentFormat == MTL::PixelFormatDepth16Unorm) {
++            if (desc.format == RenderFormat::R8_UINT) {
++                viewFormat = parentFormat == MTL::PixelFormatDepth24Unorm_Stencil8 ? MTL::PixelFormatX24_Stencil8 : MTL::PixelFormatX32_Stencil8;
++            } else {
++                viewFormat = parentFormat;
++            }
++        }
+ 
++        // (A depth-stencil texture's stencil view, chosen above, needs no PixelFormatView usage: treating
++        // it as refused read depth as stencil and striped every interior's lighting.)
++        const bool stencilView = viewFormat == MTL::PixelFormatX32_Stencil8 || viewFormat == MTL::PixelFormatX24_Stencil8;
++        if (viewFormat != parentFormat && !stencilView && !(texture->mtl->usage() & MTL::TextureUsagePixelFormatView) &&
++            !SrgbPair(viewFormat, parentFormat)) {
++            if (g_refusedTextureViews++ < 16)
++                fprintf(stderr, "[plume] texture view: format %d of a format-%d texture is not viewable (no "
++                                "PixelFormatView usage); the texture's own format is used\n",
++                        int(viewFormat), int(parentFormat));
++            viewFormat = parentFormat;
++        }
++        MTL::TextureType viewType = mapTextureViewType(desc.dimension, texture->desc.multisampling.sampleCount, arraySize);
++        if ((viewType == MTL::TextureTypeCube && arraySize != 6) || (viewType == MTL::TextureTypeCubeArray && arraySize % 6)) {
++            viewType = arraySize > 1 ? MTL::TextureType2DArray : MTL::TextureType2D;
++        }
++        if (viewType == MTL::TextureType2D && arraySize > 1) arraySize = 1;
+         this->texture = texture->mtl->newTextureView(
+-            mapPixelFormat(desc.format),
+-            mapTextureViewType(desc.dimension, texture->desc.multisampling.sampleCount, arraySize),
+-            { desc.mipSlice, mipLevels },
+-            { desc.arrayIndex, arraySize },
++            viewFormat,
++            viewType,
++            { mipSlice, mipLevels },
++            { arrayIndex, arraySize },
+             mapTextureSwizzleChannels(desc.componentMapping)
+         );
+     }
+@@ -1359,13 +1400,64 @@ namespace plume {
+         functionName->retain();
+ 
+         NS::Error *error = nullptr;
+-        const dispatch_data_t dispatchData = dispatch_data_create(data, size, dispatch_get_main_queue(), ^{});
++        // gtav: data that is not a metallib ("MTLB") is MSL source, compiled here.
++        if (size < 4 || memcmp(data, "MTLB", 4) != 0) {
++            NS::String *source = NS::String::alloc()->init(const_cast<void *>(data), size, NS::UTF8StringEncoding, false);
++            MTL::CompileOptions *options = MTL::CompileOptions::alloc()->init();
++            options->setLanguageVersion(MTL::LanguageVersion3_0);
++            // gtav (testing): GTAV_METAL_SAFE_MATH=1 compiles with IEEE semantics (NaN and infinities kept).
++            static const bool safe_math = getenv("GTAV_METAL_SAFE_MATH") != nullptr;
++            if (safe_math) {
++                options->setMathMode(MTL::MathModeSafe);
++                options->setMathFloatingPointFunctions(MTL::MathFloatingPointFunctionsPrecise);
++            }
++            library = device->mtl->newLibrary(source, options, &error);
++            options->release();
++            source->release();
++            if (library == nullptr) {
++                fprintf(stderr, "MTLDevice newLibraryWithSource: failed with error %s.\n",
++                        error ? error->localizedDescription()->utf8String() : "unknown");
++            } else {
++                readConstantTypes();
++            }
++            return;
++        }
++        // gtav: copied (the default destructor): the caller's buffer may not outlive the library,
++        // which reads its bitcode again when functions and pipelines are made.
++        const dispatch_data_t dispatchData = dispatch_data_create(data, size, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+         library = device->mtl->newLibrary(dispatchData, &error);
++        dispatch_release(dispatchData);
+ 
+         if (error != nullptr) {
+             fprintf(stderr, "MTLDevice newLibraryWithSource: failed with error %s.\n", error->localizedDescription()->utf8String());
+             return;
+         }
++        // gtav: no entry point name: the library's only function (precompiled metallibs).
++        if (functionName->length() == 0 && library->functionNames()->count() > 0) {
++            functionName->release();
++            functionName = static_cast<NS::String *>(library->functionNames()->object(0));
++            functionName->retain();
++        }
++        readConstantTypes();
++    }
++
++    // gtav: spec constant values are 32 bits for any type; Metal wants each with its declared type.
++    void MetalShader::readConstantTypes() {
++        MTL::Function *function = library->newFunction(functionName);
++        if (function == nullptr) {
++            return;
++        }
++        NS::Dictionary *constants = function->functionConstantsDictionary();
++        NS::Enumerator<NS::Object> *keys = constants->keyEnumerator<NS::Object>();
++        while (NS::Object *key = keys->nextObject()) {
++            const MTL::FunctionConstant *constant = constants->object<MTL::FunctionConstant>(key);
++            const NS::UInteger index = constant->index();
++            if (index >= constantTypes.size()) {
++                constantTypes.resize(index + 1, MTL::DataTypeUInt);
++            }
++            constantTypes[index] = constant->type();
++        }
++        function->release();
+     }
+ 
+     MetalShader::~MetalShader() {
+@@ -1395,7 +1487,8 @@ namespace plume {
+         if (specConstants != nullptr) {
+             for (uint32_t i = 0; i < specConstantsCount; i++) {
+                 const RenderSpecConstant &specConstant = specConstants[i];
+-                values->setConstantValue(&specConstant.value, MTL::DataTypeUInt, specConstant.index);
++                const MTL::DataType type = specConstant.index < constantTypes.size() ? constantTypes[specConstant.index] : MTL::DataTypeUInt;
++                values->setConstantValue(&specConstant.value, type, specConstant.index);
+             }
+         }
+         NS::Error *error = nullptr;
+@@ -1428,8 +1521,8 @@ namespace plume {
+         descriptor->setSAddressMode(mapSamplerAddressMode(desc.addressU));
+         descriptor->setTAddressMode(mapSamplerAddressMode(desc.addressV));
+         descriptor->setRAddressMode(mapSamplerAddressMode(desc.addressW));
+-        descriptor->setMaxAnisotropy(desc.anisotropyEnabled ? desc.maxAnisotropy : 1U);
+-        descriptor->setCompareFunction(desc.comparisonEnabled ? mapCompareFunction(desc.comparisonFunc) : MTL::CompareFunctionNever);
++        descriptor->setMaxAnisotropy(desc.maxAnisotropy);
++        descriptor->setCompareFunction(mapCompareFunction(desc.comparisonFunc));
+         descriptor->setLodMinClamp(desc.minLOD);
+         descriptor->setLodMaxClamp(desc.maxLOD);
+         descriptor->setBorderColor(mapSamplerBorderColor(desc.borderColor));
+@@ -1550,6 +1643,9 @@ namespace plume {
+         for (uint32_t i = 0; i < desc.inputElementsCount; i++) {
+             const RenderInputElement &inputElement = desc.inputElements[i];
+             assert(inputElement.slotIndex < MAX_VERTEX_BUFFER_BINDINGS && "Vertex attribute slot index out of range.");
++            if (inputElement.location >= 31) {
++                continue; // gtav: Metal has attributes 0-30 (Vulkan's location 31 is unused by every shader)
++            }
+ 
+             MTL::VertexAttributeDescriptor *attributeDescriptor = vertexDescriptor->attributes()->object(inputElement.location);
+             attributeDescriptor->setOffset(inputElement.alignedByteOffset);
+@@ -1591,7 +1687,8 @@ namespace plume {
+         MTL::StencilDescriptor *backFaceStencilDescriptor = nullptr;
+ 
+         if (desc.depthTargetFormat != RenderFormat::UNKNOWN) {
+-            depthStencilDescriptor->setDepthWriteEnabled(desc.depthWriteEnabled);
++            // Vulkan and D3D write depth only when the depth test is on; Metal writes it under CompareFunctionAlways.
++            depthStencilDescriptor->setDepthWriteEnabled(desc.depthEnabled && desc.depthWriteEnabled);
+             depthStencilDescriptor->setDepthCompareFunction(desc.depthEnabled ? mapCompareFunction(desc.depthFunction) : MTL::CompareFunctionAlways);
+ 
+             if (desc.stencilEnabled) {
+@@ -1636,6 +1733,7 @@ namespace plume {
+ 
+         if (error != nullptr) {
+             fprintf(stderr, "MTLDevice newRenderPipelineState: failed with error %s.\n", error->localizedDescription()->utf8String());
++            g_failedRenderPipelines++;
+             return;
+         }
+ 
+@@ -1976,8 +2074,13 @@ namespace plume {
+         // According to Apple, presenting via scheduled handler is more performant than using the presentDrawable method.
+         // We grab the underlying drawable because we might've acquired a new one by now and the old one would have been released.
+         CA::MetalDrawable *drawableMtl = drawable.mtl->retain();
+-        presentBuffer->addScheduledHandler([drawableMtl](MTL::CommandBuffer* cmdBuffer) {
+-            drawableMtl->present();
++        const double minimumDuration = presentMinimumDuration;
++        presentBuffer->addScheduledHandler([drawableMtl, minimumDuration](MTL::CommandBuffer* cmdBuffer) {
++            if (minimumDuration > 0) {
++                drawableMtl->presentAfterMinimumDuration(minimumDuration); // gtav: paced on the refresh grid
++            } else {
++                drawableMtl->present();
++            }
+         });
+ 
+         presentBuffer->addCompletedHandler([drawableMtl, presentId, this](MTL::CommandBuffer* cmdBuffer) {
+@@ -2235,10 +2338,7 @@ namespace plume {
+     void MetalQueryPool::queryResults() {
+         MetalAutoreleasePool releasePool;
+         const NS::Data* data = sampleBuffer->resolveCounterRange(NS::Range(0, results.size()));
+-        if (data == nullptr) {
+-            return;
+-        }
+-        std::memcpy(results.data(), data->bytes(), results.size() * sizeof(uint64_t));
++        std::memcpy(results.data(), data->mutableBytes(), results.size() * sizeof(uint64_t));
+     }
+ 
+     const uint64_t *MetalQueryPool::getResults() const {
+@@ -2249,6 +2349,46 @@ namespace plume {
+         return uint32_t(results.size());
+     }
+ 
++    // MetalOcclusionQueryPool
++
++    MetalOcclusionQueryPool::MetalOcclusionQueryPool(MetalDevice *device, uint32_t queryCount) {
++        MetalAutoreleasePool releasePool;
++        buffer = device->mtl->newBuffer(uint64_t(queryCount) * kSegments * sizeof(uint64_t), MTL::ResourceStorageModeShared);
++        segmentCounts.resize(queryCount, 0);
++        results.resize(queryCount, 0);
++    }
++
++    MetalOcclusionQueryPool::~MetalOcclusionQueryPool() {
++        MetalAutoreleasePool releasePool;
++        buffer->release();
++    }
++
++    void MetalOcclusionQueryPool::queryResults() {
++        const uint64_t *samples = static_cast<const uint64_t *>(buffer->contents());
++        for (size_t i = 0; i < results.size(); i++) {
++            uint64_t sum = 0;
++            for (uint32_t j = 0; j < segmentCounts[i]; j++) {
++                sum += samples[i * kSegments + j];
++            }
++            results[i] = sum;
++        }
++    }
++
++    const uint64_t *MetalOcclusionQueryPool::getResults() const {
++        return results.data();
++    }
++
++    uint32_t MetalOcclusionQueryPool::getCount() const {
++        return uint32_t(results.size());
++    }
++
++    uint64_t MetalOcclusionQueryPool::nextSegmentOffset(uint32_t queryIndex) {
++        uint32_t &count = segmentCounts[queryIndex];
++        const uint32_t segment = std::min(count, kSegments - 1);
++        count = std::min(count + 1, kSegments);
++        return (uint64_t(queryIndex) * kSegments + segment) * sizeof(uint64_t);
++    }
++
+     // MetalCommandList
+ 
+     MetalCommandList::MetalCommandList(const MetalCommandQueue *queue) {
+@@ -2512,6 +2652,10 @@ namespace plume {
+         assert(activeGraphicsPipelineLayout != nullptr);
+ 
+         MetalAutoreleasePool releasePool;
++        // gtav: a pipeline Metal could not create (its error was printed then) draws nothing.
++        if (activeRenderState == nullptr || activeRenderState->renderPipelineState == nullptr) {
++            return;
++        }
+         checkActiveRenderEncoder();
+         checkForUpdatesInGraphicsState();
+ 
+@@ -2522,6 +2666,9 @@ namespace plume {
+         assert(activeGraphicsPipelineLayout != nullptr);
+ 
+         MetalAutoreleasePool releasePool;
++        if (activeRenderState == nullptr || activeRenderState->renderPipelineState == nullptr) {
++            return; // gtav: as drawInstanced
++        }
+         checkActiveRenderEncoder();
+         checkForUpdatesInGraphicsState();
+ 
+@@ -2720,32 +2867,27 @@ namespace plume {
+     void MetalCommandList::setViewports(const RenderViewport *viewports, const uint32_t count) {
+         viewportVector.resize(count);
+ 
+-        // Since viewports are set at the encoder level, we mark it as dirty so it'll be updated on next active encoder check
+-        dirtyGraphicsState.viewports |= count != stateCache.lastViewports.size();
+-
+         for (uint32_t i = 0; i < count; i++) {
+             const MTL::Viewport viewport { viewports[i].x, viewports[i].y, viewports[i].width, viewports[i].height, viewports[i].minDepth, viewports[i].maxDepth };
+             viewportVector[i] = viewport;
++        }
+ 
+-            if (!dirtyGraphicsState.viewports && !viewportsEqual(stateCache.lastViewports[i], viewport)) {
+-                dirtyGraphicsState.viewports = 1;
+-            }
++        // Since viewports are set at the encoder level, we mark it as dirty so it'll be updated on next active encoder check
++        if (viewportVector != stateCache.lastViewports) {
++            dirtyGraphicsState.viewports = 1;
+         }
+     }
+ 
+     void MetalCommandList::setScissors(const RenderRect *scissorRects, const uint32_t count) {
+         scissorVector.resize(count);
+ 
+-        // Since scissors are set at the encoder level, we mark it as dirty so it'll be updated on next active encoder check
+-        dirtyGraphicsState.scissors |= count != stateCache.lastScissors.size();
+-
+         for (uint32_t i = 0; i < count; i++) {
+-            const MTL::ScissorRect scissor = clampScissorRectIfNecessary(scissorRects[i], targetFramebuffer);
+-            scissorVector[i] = scissor;
++            scissorVector[i] = clampScissorRectIfNecessary(scissorRects[i], targetFramebuffer);
++        }
+ 
+-            if (!dirtyGraphicsState.scissors && !scissorsEqual(stateCache.lastScissors[i], scissor)) {
+-                dirtyGraphicsState.scissors = 1;
+-            }
++        // Since scissors are set at the encoder level, we mark it as dirty so it'll be updated on next active encoder check
++        if (scissorVector != stateCache.lastScissors) {
++            dirtyGraphicsState.scissors = 1;
+         }
+     }
+ 
+@@ -2790,6 +2932,21 @@ namespace plume {
+         activeRenderEncoder->setDepthBias(0.0f, 0.0f, 0.0f);
+     }
+ 
++    // gtav: a quad clear leaves its own pipeline, depth-stencil state, stencil reference, cull mode,
++    // depth bias and viewport on the encoder. Restoring the cache as it was before made the next
++    // draws with the same state skip setting it again (and run with the clear's).
++    void MetalCommandList::restoreStateAfterClear(const StateCache &previous) {
++        stateCache = previous;
++        stateCache.lastPipelineState = nullptr;
++        stateCache.lastDepthStencilState = nullptr;
++        stateCache.lastStencilReference = ~0u;
++        stateCache.lastCullMode = MTL::CullModeNone;
++        stateCache.lastDepthBias = stateCache.lastDepthBiasClamp = stateCache.lastSlopeScaledDepthBias = 0.0f;
++        stateCache.lastViewports.clear();
++        stateCache.lastScissors.clear();
++        dirtyGraphicsState.setAll();
++    }
++
+     void MetalCommandList::handlePendingClears() {
+         if (!pendingClears.active) {
+             return;
+@@ -2884,8 +3041,7 @@ namespace plume {
+         activeRenderEncoder->popDebugGroup();
+ 
+         // Restore previous state if we had one
+-        stateCache = previousCache;
+-        dirtyGraphicsState.setAll();
++        restoreStateAfterClear(previousCache);
+     }
+ 
+     void MetalCommandList::clearDepthStencil(const bool clearDepth, const bool clearStencil, const float depthValue, const uint32_t stencilValue, const RenderRect *clearRects, const uint32_t clearRectsCount) {
+@@ -2977,14 +3133,16 @@ namespace plume {
+                 clearDepths[j] = depthValue;
+             }
+             activeRenderEncoder->setFragmentBytes(clearDepths, alignUp(sizeof(float) * rectCount), 0);
++            if (clearStencil) {
++                activeRenderEncoder->setStencilReferenceValue(stencilValue); // gtav: REPLACE writes the reference
++            }
+ 
+             activeRenderEncoder->drawPrimitives(MTL::PrimitiveTypeTriangle, 0.0, 6 * rectCount);
+ 
+             activeRenderEncoder->popDebugGroup();
+ 
+             // Restore previous state if we had one
+-            stateCache = previousCache;
+-            dirtyGraphicsState.setAll();
++            restoreStateAfterClear(previousCache);
+         }
+     }
+ 
+@@ -3255,7 +3413,47 @@ namespace plume {
+ 
+     void MetalCommandList::resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) {
+         assert(queryPool != nullptr);
+-        // No-op
++        if (auto *occlusionPool = dynamic_cast<MetalOcclusionQueryPool *>(const_cast<RenderQueryPool *>(queryPool))) {
++            const uint32_t end = std::min(queryFirstIndex + queryCount, uint32_t(occlusionPool->segmentCounts.size()));
++            for (uint32_t i = queryFirstIndex; i < end; i++) {
++                occlusionPool->segmentCounts[i] = 0;
++            }
++        }
++    }
++
++    void *MetalCommandList::beginExternalEncoding() {
++        endOtherEncoders(EncoderType::Render);
++        if (targetFramebuffer != nullptr) {
++            handlePendingClears();
++        }
++        endActiveRenderEncoder();
++        stateCache.reset();
++        dirtyGraphicsState.setAll();
++        dirtyComputeState.setAll();
++        return mtl;
++    }
++
++    void MetalCommandList::beginOcclusionQuery(const RenderQueryPool *queryPool, uint32_t queryIndex) {
++        auto *pool = static_cast<MetalOcclusionQueryPool *>(const_cast<RenderQueryPool *>(queryPool));
++        activeOcclusionPool = pool;
++        activeOcclusionQuery = queryIndex;
++        if (activeRenderEncoder != nullptr) {
++            if (activeRenderVisibilityBuffer == pool->buffer) {
++                activeRenderEncoder->setVisibilityResultMode(MTL::VisibilityResultModeCounting, pool->nextSegmentOffset(queryIndex));
++            } else {
++                endActiveRenderEncoder(); // the next pass is begun with the pool's buffer
++            }
++        }
++    }
++
++    void MetalCommandList::endOcclusionQuery(const RenderQueryPool *queryPool, uint32_t queryIndex) {
++        if (activeOcclusionPool != queryPool || activeOcclusionQuery != queryIndex) {
++            return;
++        }
++        if (activeRenderEncoder != nullptr && activeRenderVisibilityBuffer == activeOcclusionPool->buffer) {
++            activeRenderEncoder->setVisibilityResultMode(MTL::VisibilityResultModeDisabled, 0);
++        }
++        activeOcclusionPool = nullptr;
+     }
+ 
+     void MetalCommandList::writeTimestamp(const RenderQueryPool *queryPool, uint32_t queryIndex) {
+@@ -3433,7 +3631,13 @@ namespace plume {
+                 renderDescriptor->setSamplePositions(targetFramebuffer->samplePositions, targetFramebuffer->sampleCount);
+             }
+ 
++            activeRenderVisibilityBuffer = activeOcclusionPool != nullptr ? activeOcclusionPool->buffer : nullptr;
++            renderDescriptor->setVisibilityResultBuffer(activeRenderVisibilityBuffer);
++
+             activeRenderEncoder = mtl->renderCommandEncoder(renderDescriptor);
++            if (activeOcclusionPool != nullptr) {
++                activeRenderEncoder->setVisibilityResultMode(MTL::VisibilityResultModeCounting, activeOcclusionPool->nextSegmentOffset(activeOcclusionQuery));
++            }
+             activeRenderEncoder->setLabel(MTLSTR("Graphics Render Encoder"));
+ 
+             barrierWait(MetalBarrierStage::GRAPHICS, activeRenderEncoder);
+@@ -3522,7 +3726,7 @@ namespace plume {
+ 
+         // Viewports
+         if (dirtyGraphicsState.viewports) {
+-            if (!viewportVector.empty()) {
++            if (!viewportVector.empty() && viewportVector != stateCache.lastViewports) {
+                 activeRenderEncoder->setViewports(viewportVector.data(), viewportVector.size());
+                 stateCache.lastViewports = viewportVector;
+             }
+@@ -3531,7 +3735,7 @@ namespace plume {
+ 
+         // Scissors
+         if (dirtyGraphicsState.scissors) {
+-            if (!scissorVector.empty()) {
++            if (!scissorVector.empty() && scissorVector != stateCache.lastScissors) {
+                 activeRenderEncoder->setScissorRects(scissorVector.data(), scissorVector.size());
+                 stateCache.lastScissors = scissorVector;
+             }
+@@ -3654,7 +3858,7 @@ namespace plume {
+         }
+ 
+         if (isCompute) {
+-            auto* computeEncoder = reinterpret_cast<MTL::ComputeCommandEncoder*>(encoder);
++            auto* computeEncoder = static_cast<MTL::ComputeCommandEncoder*>(encoder);
+             {
+                 std::lock_guard lock(device->resourcesMutex);
+                 for (const auto* resource : device->gpuAddressableResources) {
+@@ -3669,18 +3873,17 @@ namespace plume {
+                 }
+             }
+         } else {
+-            constexpr MTL::RenderStages stages = MTL::RenderStageVertex | MTL::RenderStageFragment;
+-            auto* renderEncoder = reinterpret_cast<MTL::RenderCommandEncoder*>(encoder);
++            auto* renderEncoder = static_cast<MTL::RenderCommandEncoder*>(encoder);
+             {
+                 std::lock_guard lock(device->resourcesMutex);
+                 for (const auto* resource : device->gpuAddressableResources) {
+-                    renderEncoder->useResource(resource, MTL::ResourceUsageRead | MTL::ResourceUsageWrite, stages);
++                    renderEncoder->useResource(resource, MTL::ResourceUsageRead | MTL::ResourceUsageWrite);
+                 }
+             }
+             for (const auto* descriptorSet : currentEncoderDescriptorSets) {
+                 for (const auto& entry : descriptorSet->resourceEntries) {
+                     if (entry.resource != nullptr) {
+-                        renderEncoder->useResource(entry.resource, mapResourceUsage(entry.type), stages);
++                        renderEncoder->useResource(entry.resource, mapResourceUsage(entry.type), MTL::RenderStageVertex | MTL::RenderStageFragment);
+                     }
+                 }
+             }
+@@ -3895,7 +4098,7 @@ namespace plume {
+         // TODO: Support Raytracing.
+         // capabilities.raytracing = mtl->supportsRaytracing();
+         capabilities.maxTextureSize = mtl->supportsFamily(MTL::GPUFamilyApple3) ? 16384 : 8192;
+-        capabilities.sampleLocations = mtl->areProgrammableSamplePositionsSupported();
++        capabilities.sampleLocations = mtl->programmableSamplePositionsSupported();
+         capabilities.resolveRegion = true;
+         capabilities.resolveModes = false;
+         capabilities.scalarBlockLayout = true;
+@@ -3905,7 +4108,6 @@ namespace plume {
+         capabilities.uma = mtl->hasUnifiedMemory();
+         capabilities.gpuUploadHeap = capabilities.uma;
+         capabilities.queryPools = timestampCounterSet != nullptr;
+-        capabilities.packed16BitFormats = mtl->supportsFamily(MTL::GPUFamilyApple1);
+         capabilities.samplerMirrorClampToEdge = true;
+ 
+ #if PLUME_IOS
+@@ -4019,6 +4221,10 @@ namespace plume {
+         return std::make_unique<MetalFramebuffer>(this, desc);
+     }
+ 
++    std::unique_ptr<RenderQueryPool> MetalDevice::createOcclusionQueryPool(uint32_t queryCount) {
++        return std::make_unique<MetalOcclusionQueryPool>(this, queryCount);
++    }
++
+     std::unique_ptr<RenderQueryPool> MetalDevice::createQueryPool(uint32_t queryCount) {
+         return std::make_unique<MetalQueryPool>(this, queryCount);
+     }
+diff --git a/plume_metal.h b/plume_metal.h
+index 59ae129..e512b3f 100644
+--- a/plume_metal.h
++++ b/plume_metal.h
+@@ -203,6 +203,7 @@ namespace plume {
+         RenderTextureDesc desc;
+         RenderBarrierStages barrierStages = RenderBarrierStage::NONE;
+         virtual MTL::Texture* getTexture() const = 0;
++        void *getNativeHandle() const override { return getTexture(); }
+     };
+ 
+     struct MetalDescriptorSet : RenderDescriptorSet {
+@@ -252,6 +253,8 @@ namespace plume {
+         void wait() override;
+         bool resize() override;
+         bool needsResize() const override;
++        void setPresentMinimumDuration(double seconds) override { presentMinimumDuration = seconds; }
++        double presentMinimumDuration = 0; // gtav
+         void setVsyncEnabled(bool vsyncEnabled) override;
+         bool isVsyncEnabled() const override;
+         uint32_t getWidth() const override;
+@@ -306,6 +309,24 @@ namespace plume {
+         virtual uint32_t getCount() const override;
+     };
+ 
++    // gtav: occlusion queries. Metal counts a render pass's passing samples into one slot of a
++    // visibility result buffer; a query may span several render passes, so each query has
++    // kSegments slots (one per pass it covers) and its result is their sum.
++    struct MetalOcclusionQueryPool : RenderQueryPool {
++        static constexpr uint32_t kSegments = 8;
++        MTL::Buffer *buffer = nullptr;
++        std::vector<uint32_t> segmentCounts;
++        std::vector<uint64_t> results;
++
++        MetalOcclusionQueryPool(MetalDevice *device, uint32_t queryCount);
++        virtual ~MetalOcclusionQueryPool() override;
++        virtual void queryResults() override;
++        virtual const uint64_t *getResults() const override;
++        virtual uint32_t getCount() const override;
++        // Offset of the query's next segment (the last one again once all are used).
++        uint64_t nextSegmentOffset(uint32_t queryIndex);
++    };
++
+     enum MetalBarrierStage {
+         GRAPHICS = 0,
+         COMPUTE,
+@@ -353,6 +374,9 @@ namespace plume {
+         EncoderType activeType = EncoderType::None;
+         bool startedEncoding = false;
+         MTL::RenderCommandEncoder *activeRenderEncoder = nullptr;
++        MTL::Buffer *activeRenderVisibilityBuffer = nullptr; // gtav: the active render encoder's
++        MetalOcclusionQueryPool *activeOcclusionPool = nullptr;
++        uint32_t activeOcclusionQuery = 0;
+         MTL::ComputeCommandEncoder *activeComputeEncoder = nullptr;
+         MTL::BlitCommandEncoder *activeBlitEncoder = nullptr;
+         MTL::ComputeCommandEncoder *activeResolveComputeEncoder = nullptr;
+@@ -494,6 +518,9 @@ namespace plume {
+         void discardTexture(const RenderTexture* texture) override;
+         void resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) override;
+         void writeTimestamp(const RenderQueryPool *queryPool, uint32_t queryIndex) override;
++        void beginOcclusionQuery(const RenderQueryPool *queryPool, uint32_t queryIndex) override;
++        void *beginExternalEncoding() override;
++        void endOcclusionQuery(const RenderQueryPool *queryPool, uint32_t queryIndex) override;
+         void endOtherEncoders(EncoderType type);
+         void checkActiveComputeEncoder();
+         void endActiveComputeEncoder();
+@@ -506,6 +533,7 @@ namespace plume {
+         void prepareClearVertices(const RenderRect& rect, simd::float2* outVertices);
+         void checkForUpdatesInGraphicsState();
+         void setCommonClearState() const;
++        void restoreStateAfterClear(const StateCache &previous);
+         void handlePendingClears();
+ 
+         void barrierWait(MetalBarrierStage stage, MTL::RenderCommandEncoder* encoder);
+@@ -635,8 +663,10 @@ namespace plume {
+         RenderShaderFormat format = RenderShaderFormat::UNKNOWN;
+         MTL::Library *library = nullptr;
+         NS::String *debugName = nullptr;
++        std::vector<MTL::DataType> constantTypes; // gtav: declared type per function constant index
+ 
+         MetalShader(const MetalDevice *device, const void *data, uint64_t size, const char *entryPointName, RenderShaderFormat format);
++        void readConstantTypes();
+         ~MetalShader() override;
+         virtual void setName(const std::string &name) override;
+         MTL::Function* createFunction(const RenderSpecConstant *specConstants, uint32_t specConstantsCount) const;
+@@ -747,6 +777,7 @@ namespace plume {
+         std::unique_ptr<RenderCommandSemaphore> createCommandSemaphore() override;
+         std::unique_ptr<RenderFramebuffer> createFramebuffer(const RenderFramebufferDesc &desc) override;
+         std::unique_ptr<RenderQueryPool> createQueryPool(uint32_t queryCount) override;
++        std::unique_ptr<RenderQueryPool> createOcclusionQueryPool(uint32_t queryCount) override;
+         void setBottomLevelASBuildInfo(RenderBottomLevelASBuildInfo &buildInfo, const RenderBottomLevelASMesh *meshes, uint32_t meshCount, bool preferFastBuild, bool preferFastTrace) override;
+         void setTopLevelASBuildInfo(RenderTopLevelASBuildInfo &buildInfo, const RenderTopLevelASInstance *instances, uint32_t instanceCount, bool preferFastBuild, bool preferFastTrace) override;
+         void setShaderBindingTableInfo(RenderShaderBindingTableInfo &tableInfo, const RenderShaderBindingGroups &groups, const RenderPipeline *pipeline, RenderDescriptorSet **descriptorSets, uint32_t descriptorSetCount) override;
 diff --git a/plume_render_interface.h b/plume_render_interface.h
-index 2048557..6df11cb 100644
+index 2048557..5b2189f 100644
 --- a/plume_render_interface.h
 +++ b/plume_render_interface.h
-@@ -127,6 +127,8 @@ namespace plume {
+@@ -40,6 +40,8 @@ namespace plume {
+         virtual ~RenderTexture() { }
+         virtual std::unique_ptr<RenderTextureView> createTextureView(const RenderTextureViewDesc &desc) const = 0;
+         virtual void setName(const std::string &name) = 0;
++        // gtav: the backend's own texture object (Metal: id<MTLTexture>), nullptr where not offered.
++        virtual void *getNativeHandle() const { return nullptr; }
+     };
+ 
+     struct RenderAccelerationStructure {
+@@ -93,6 +95,9 @@ namespace plume {
+         virtual bool needsResize() const = 0;
+         virtual void setVsyncEnabled(bool vsyncEnabled) = 0;
+         virtual bool isVsyncEnabled() const = 0;
++        // gtav: every presented image stays up at least this many seconds (0: off), on the display's
++        // refresh grid (Metal: presentAfterMinimumDuration). Frame pacing at a capped rate.
++        virtual void setPresentMinimumDuration(double seconds) { }
+         virtual uint32_t getWidth() const = 0;
+         virtual uint32_t getHeight() const = 0;
+         virtual RenderTexture *getTexture(uint32_t textureIndex) = 0;
+@@ -115,6 +120,25 @@ namespace plume {
+         virtual ~RenderCommandList() { }
+         virtual void begin() = 0;
+         virtual void end() = 0;
++        // Frees the recorded commands ahead of the next begin(), from any thread that owns the
++        // list then (its fence signalled): begin() skips its own reset. Default: begin() resets.
++        virtual void resetAhead() {}
++        // gtav: the command lists of one frame recorded on several threads, out of order. The
++        // source of a barrier (the layout and stages the resource was left in) is what plume keeps
++        // per resource as barriers are recorded, which is only right when they are recorded in
++        // the order they execute. resolveBarriers() takes that step alone: called in execution
++        // order (on any list of the device, one thread at a time), it hands back every resource's
++        // previous state and stores the new one; barriersResolved() then records the barrier from
++        // those on whichever list, at any time. False: this backend keeps no such state (record
++        // with barriers()).
++        virtual bool resolveBarriers(RenderBarrierStages stages, const RenderBufferBarrier *bufferBarriers, uint32_t bufferBarriersCount, const RenderTextureBarrier *textureBarriers, uint32_t textureBarriersCount, RenderBarrierStages *bufferOldStages, RenderTextureLayout *textureOldLayouts, RenderBarrierStages *textureOldStages) { return false; }
++        virtual void barriersResolved(RenderBarrierStages stages, const RenderBufferBarrier *bufferBarriers, uint32_t bufferBarriersCount, const RenderBarrierStages *bufferOldStages, const RenderTextureBarrier *textureBarriers, uint32_t textureBarriersCount, const RenderTextureLayout *textureOldLayouts, const RenderBarrierStages *textureOldStages) { barriers(stages, bufferBarriers, bufferBarriersCount, textureBarriers, textureBarriersCount); }
++        // Copies and resolves read the layout plume keeps for their textures the same way:
++        // trackedLayout() is that layout now (UNKNOWN: not kept by this backend), and
++        // overrideNextCopyLayouts() gives this list's next copy or resolve call the layouts to use
++        // instead (UNKNOWN: the kept one).
++        virtual RenderTextureLayout trackedLayout(const RenderTexture *texture) { return RenderTextureLayout::UNKNOWN; }
++        virtual void overrideNextCopyLayouts(RenderTextureLayout dstLayout, RenderTextureLayout srcLayout) { }
+         virtual void barriers(RenderBarrierStages stages, const RenderBufferBarrier *bufferBarriers, uint32_t bufferBarriersCount, const RenderTextureBarrier *textureBarriers, uint32_t textureBarriersCount) = 0;
+         virtual void dispatch(uint32_t threadGroupCountX, uint32_t threadGroupCountY, uint32_t threadGroupCountZ) = 0;
+         virtual void traceRays(uint32_t width, uint32_t height, uint32_t depth, RenderBufferReference shaderBindingTable, const RenderShaderBindingGroupsInfo &shaderBindingGroupsInfo) = 0;
+@@ -127,6 +151,8 @@ namespace plume {
          virtual void setGraphicsPipelineLayout(const RenderPipelineLayout *pipelineLayout) = 0;
          virtual void setGraphicsPushConstants(uint32_t rangeIndex, const void *data, uint32_t offset = 0, uint32_t size = 0) = 0;
          virtual void setGraphicsDescriptorSet(RenderDescriptorSet *descriptorSet, uint32_t setIndex) = 0;
@@ -101,7 +834,7 @@ index 2048557..6df11cb 100644
          virtual void setGraphicsRootDescriptor(RenderBufferReference bufferReference, uint32_t rootDescriptorIndex) = 0;
          virtual void setRaytracingPipelineLayout(const RenderPipelineLayout *pipelineLayout) = 0;
          virtual void setRaytracingPushConstants(uint32_t rangeIndex, const void *data, uint32_t offset = 0, uint32_t size = 0) = 0;
-@@ -150,6 +152,13 @@ namespace plume {
+@@ -150,6 +176,17 @@ namespace plume {
          virtual void discardTexture(const RenderTexture* texture) = 0; // D3D12 only.
          virtual void resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) = 0;
          virtual void writeTimestamp(const RenderQueryPool *queryPool, uint32_t queryIndex) = 0;
@@ -112,10 +845,14 @@ index 2048557..6df11cb 100644
 +        // Per-draw fragment shading rate (1x1, 2x1, 1x2, 2x2), Vulkan with VK_KHR_fragment_shading_rate
 +        // only; setFramebuffer resets it to 1x1.
 +        virtual void setFragmentShadingRate(uint32_t width, uint32_t height) { }
++        // gtav: work encoded into this list's native command buffer by outside code (MetalFX): ends
++        // what the list is recording and returns the MTLCommandBuffer (nullptr: not Metal). The list
++        // binds all of its state again afterwards.
++        virtual void *beginExternalEncoding() { return nullptr; }
  
          // Concrete implementation shortcuts.
          inline void barriers(RenderBarrierStages stages, const RenderBufferBarrier &barrier) {
-@@ -241,6 +250,8 @@ namespace plume {
+@@ -241,6 +278,8 @@ namespace plume {
          virtual std::unique_ptr<RenderCommandSemaphore> createCommandSemaphore() = 0;
          virtual std::unique_ptr<RenderFramebuffer> createFramebuffer(const RenderFramebufferDesc &desc) = 0;
          virtual std::unique_ptr<RenderQueryPool> createQueryPool(uint32_t queryCount) = 0;
@@ -151,10 +888,19 @@ index acfedce..d49581a 100644
              return addRange(RenderDescriptorRange(RenderDescriptorRangeType::SAMPLER, binding, count, nullptr));
          }
 diff --git a/plume_render_interface_types.h b/plume_render_interface_types.h
-index ad63e0e..2ad1ad4 100644
+index 02bdbfe..2ad1ad4 100644
 --- a/plume_render_interface_types.h
 +++ b/plume_render_interface_types.h
-@@ -166,6 +166,7 @@ namespace plume {
+@@ -145,8 +145,6 @@ namespace plume {
+         R8_UINT,
+         R8_SNORM,
+         R8_SINT,
+-        B5G6R5_UNORM,
+-        B5G5R5A1_UNORM,
+         BC1_TYPELESS,
+         BC1_UNORM,
+         BC1_UNORM_SRGB,
+@@ -168,6 +166,7 @@ namespace plume {
          BC7_TYPELESS,
          BC7_UNORM,
          BC7_UNORM_SRGB,
@@ -162,7 +908,7 @@ index ad63e0e..2ad1ad4 100644
          MAX
      };
  
-@@ -351,7 +352,9 @@ namespace plume {
+@@ -353,7 +352,9 @@ namespace plume {
          READ_WRITE_STRUCTURED_BUFFER,
          BYTE_ADDRESS_BUFFER,
          READ_WRITE_BYTE_ADDRESS_BUFFER,
@@ -173,7 +919,7 @@ index ad63e0e..2ad1ad4 100644
      };
  
      enum class RenderRootDescriptorType {
-@@ -453,6 +456,9 @@ namespace plume {
+@@ -455,6 +456,9 @@ namespace plume {
              GRAPHICS = 1U << 0,
              COMPUTE = 1U << 1,
              COPY = 1U << 2,
@@ -183,7 +929,7 @@ index ad63e0e..2ad1ad4 100644
              GRAPHICS_AND_COMPUTE = GRAPHICS | COMPUTE,
              ALL = GRAPHICS | COMPUTE | COPY
          };
-@@ -565,6 +571,7 @@ namespace plume {
+@@ -567,13 +571,12 @@ namespace plume {
          case RenderFormat::R8G8_SINT:
          case RenderFormat::R16_TYPELESS:
          case RenderFormat::R16_FLOAT:
@@ -191,7 +937,14 @@ index ad63e0e..2ad1ad4 100644
          case RenderFormat::D16_UNORM:
          case RenderFormat::R16_UNORM:
          case RenderFormat::R16_UINT:
-@@ -648,6 +655,7 @@ namespace plume {
+         case RenderFormat::R16_SNORM:
+         case RenderFormat::R16_SINT:
+-        case RenderFormat::B5G6R5_UNORM:
+-        case RenderFormat::B5G5R5A1_UNORM:
+             return 2;
+         case RenderFormat::R8_TYPELESS:
+         case RenderFormat::R8_UNORM:
+@@ -652,6 +655,7 @@ namespace plume {
          case RenderFormat::R8G8_SINT:
          case RenderFormat::R16_TYPELESS:
          case RenderFormat::R16_FLOAT:
@@ -199,7 +952,16 @@ index ad63e0e..2ad1ad4 100644
          case RenderFormat::D16_UNORM:
          case RenderFormat::R16_UNORM:
          case RenderFormat::R16_UINT:
-@@ -1627,6 +1635,8 @@ namespace plume {
+@@ -662,8 +666,6 @@ namespace plume {
+         case RenderFormat::R8_UINT:
+         case RenderFormat::R8_SNORM:
+         case RenderFormat::R8_SINT:
+-        case RenderFormat::B5G6R5_UNORM:
+-        case RenderFormat::B5G5R5A1_UNORM:
+             return 1;
+         case RenderFormat::BC1_TYPELESS:
+         case RenderFormat::BC1_UNORM:
+@@ -1633,6 +1635,8 @@ namespace plume {
          const RenderTexture *depthAttachment = nullptr;
          const RenderTextureView *depthAttachmentView = nullptr;
          bool depthAttachmentReadOnly = false;
@@ -208,14 +970,25 @@ index ad63e0e..2ad1ad4 100644
  
          RenderFramebufferDesc() = default;
  
+@@ -1820,9 +1824,6 @@ namespace plume {
+ 
+         // Query Pools.
+         bool queryPools = false;
+-
+-        // 16-bit packed pixel formats (e.g. B5G6R5, B5G5R5A1).
+-        bool packed16BitFormats = false;
+     };
+ 
+     struct RenderInterfaceCapabilities {
 diff --git a/plume_vulkan.cpp b/plume_vulkan.cpp
-index 4fdc4bf..fe25401 100644
+index 6be006c..d53b3c7 100644
 --- a/plume_vulkan.cpp
 +++ b/plume_vulkan.cpp
-@@ -11,7 +11,16 @@
+@@ -11,7 +11,17 @@
  #include "plume_vulkan.h"
  
  #include <algorithm>
++#include <atomic>
 +#include <chrono>
  #include <cmath>
 +#if defined(__APPLE__)
@@ -229,12 +1002,12 @@ index 4fdc4bf..fe25401 100644
  #include <climits>
  #include <unordered_map>
  
-@@ -28,6 +37,25 @@
+@@ -28,6 +38,25 @@
  // - Fix resource pools.
  
  namespace plume {
 +    // Counters for the host renderer's per-frame stats: render passes begun, barrier calls.
-+    uint32_t g_statRenderPasses = 0, g_statBarriers = 0;
++    std::atomic<uint32_t> g_statRenderPasses{0}, g_statBarriers{0};  // (lists may be recorded on several threads)
 +    bool g_exactBarrierStages = true;  // strip TOP_OF_PIPE / BOTTOM_OF_PIPE next to other stages (see barriers)
 +    // Every render pass also declares its colour attachments as input attachments (same indices,
 +    // GENERAL layout) and render targets get the input attachment usage, so a pipeline can read the
@@ -244,8 +1017,8 @@ index 4fdc4bf..fe25401 100644
 +    // (LOAD_OP_CLEAR) instead of a LOAD followed by vkCmdClearAttachments: tilers (Adreno, Mali) skip
 +    // reading the old contents into tile memory. g_statLoadClears counts the attachments so cleared.
 +    bool g_clearLoadOps = false;
-+    uint32_t g_statLoadClears = 0;
-+    uint32_t g_statClearsInPass = 0, g_statClearsPartial = 0;  // clears that could not become load ops, and why
++    std::atomic<uint32_t> g_statLoadClears{0};
++    std::atomic<uint32_t> g_statClearsInPass{0}, g_statClearsPartial{0};  // clears that could not become load ops, and why
 +
 +    static std::vector<uint8_t> &pipelineCacheSeed() {
 +        static std::vector<uint8_t> seed;
@@ -255,16 +1028,18 @@ index 4fdc4bf..fe25401 100644
      // Backend constants.
  
      // Required buffer alignment for acceleration structures.
-@@ -87,6 +115,8 @@ namespace plume {
+@@ -87,6 +116,10 @@ namespace plume {
          VK_KHR_PRESENT_ID_EXTENSION_NAME,
          VK_KHR_PRESENT_WAIT_EXTENSION_NAME,
          VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME,
 +        VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME,
 +        VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME,  // required by fragment shading rate on Vulkan 1.1
-         // Vulkan spec requires this to be enabled if supported by the driver.
-         VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME,
++        // Vulkan spec requires this to be enabled if supported by the driver.
++        VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME,
      };
-@@ -175,6 +205,8 @@ namespace plume {
+ 
+     // Common functions.
+@@ -173,6 +206,8 @@ namespace plume {
              return VK_FORMAT_R32_SINT;
          case RenderFormat::R8G8_TYPELESS:
              return VK_FORMAT_R8G8_UNORM;
@@ -273,7 +1048,20 @@ index 4fdc4bf..fe25401 100644
          case RenderFormat::R8G8_UNORM:
              return VK_FORMAT_R8G8_UNORM;
          case RenderFormat::R8G8_UINT:
-@@ -527,6 +559,10 @@ namespace plume {
+@@ -205,12 +240,6 @@ namespace plume {
+             return VK_FORMAT_R8_SNORM;
+         case RenderFormat::R8_SINT:
+             return VK_FORMAT_R8_SINT;
+-        case RenderFormat::B5G6R5_UNORM:
+-            // Vulkan specifies the component order in reverse
+-            return VK_FORMAT_R5G6B5_UNORM_PACK16;
+-        case RenderFormat::B5G5R5A1_UNORM:
+-            // Vulkan specifies the component order in reverse
+-            return VK_FORMAT_A1R5G5B5_UNORM_PACK16;
+         case RenderFormat::BC1_TYPELESS:
+             return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+         case RenderFormat::BC1_UNORM:
+@@ -531,6 +560,10 @@ namespace plume {
              return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
          case RenderDescriptorRangeType::ACCELERATION_STRUCTURE:
              return VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
@@ -284,7 +1072,7 @@ index 4fdc4bf..fe25401 100644
          default:
              assert(false && "Unknown descriptor range type.");
              return VK_DESCRIPTOR_TYPE_MAX_ENUM;
-@@ -619,6 +655,13 @@ namespace plume {
+@@ -623,6 +656,13 @@ namespace plume {
              }
          }
  
@@ -298,7 +1086,7 @@ index 4fdc4bf..fe25401 100644
          if (stages & RenderBarrierStage::COMPUTE) {
              flags |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
  
-@@ -835,7 +878,7 @@ namespace plume {
+@@ -839,7 +879,7 @@ namespace plume {
          bufferInfo.usage |= (desc.flags & RenderBufferFlag::ACCELERATION_STRUCTURE_INPUT) ? VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR : 0;
          bufferInfo.usage |= (desc.flags & RenderBufferFlag::SHADER_BINDING_TABLE) ? VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR : 0;
          
@@ -307,7 +1095,7 @@ index 4fdc4bf..fe25401 100644
          const bool useDeviceAddress = device->capabilities.bufferDeviceAddress && (desc.flags & deviceAddressMask);
          bufferInfo.usage |= useDeviceAddress ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0;
          
-@@ -930,7 +973,15 @@ namespace plume {
+@@ -934,7 +974,15 @@ namespace plume {
          info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
          info.pNext = nullptr;
          info.buffer = vk;
@@ -324,7 +1112,7 @@ index 4fdc4bf..fe25401 100644
      }
  
      // VulkanBufferFormattedView
-@@ -986,6 +1037,7 @@ namespace plume {
+@@ -990,6 +1038,7 @@ namespace plume {
          imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
          imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
          imageInfo.usage |= (desc.flags & RenderTextureFlag::RENDER_TARGET) ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0;
@@ -332,7 +1120,7 @@ index 4fdc4bf..fe25401 100644
          imageInfo.usage |= (desc.flags & RenderTextureFlag::DEPTH_TARGET) ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : 0;
          imageInfo.usage |= (desc.flags & RenderTextureFlag::STORAGE) ? VK_IMAGE_USAGE_STORAGE_BIT : 0;
  
-@@ -1007,6 +1059,13 @@ namespace plume {
+@@ -1011,6 +1060,13 @@ namespace plume {
          if (desc.committed) {
              createInfo.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
          }
@@ -346,7 +1134,7 @@ index 4fdc4bf..fe25401 100644
  
          VkResult res = vmaCreateImage(device->allocator, &imageInfo, &createInfo, &vk, &allocation, &allocationInfo);
          if (res != VK_SUCCESS) {
-@@ -1094,6 +1153,12 @@ namespace plume {
+@@ -1098,6 +1154,12 @@ namespace plume {
          viewInfo.components.b = toVk(desc.componentMapping.b);
          viewInfo.components.a = toVk(desc.componentMapping.a);
          viewInfo.subresourceRange.aspectMask = toViewAspectFlags(texture->desc.flags);
@@ -359,7 +1147,7 @@ index 4fdc4bf..fe25401 100644
          viewInfo.subresourceRange.baseMipLevel = desc.mipSlice;
          viewInfo.subresourceRange.levelCount = mipLevels;
          viewInfo.subresourceRange.baseArrayLayer = desc.arrayIndex;
-@@ -1390,7 +1455,7 @@ namespace plume {
+@@ -1394,7 +1456,7 @@ namespace plume {
          pipelineInfo.layout = pipelineLayout->vk;
          pipelineInfo.stage = stageInfo;
  
@@ -368,7 +1156,7 @@ index 4fdc4bf..fe25401 100644
          if (res != VK_SUCCESS) {
              fprintf(stderr, "vkCreateComputePipelines failed with error code 0x%X.\n", res);
              return;
-@@ -1617,6 +1682,10 @@ namespace plume {
+@@ -1621,6 +1683,10 @@ namespace plume {
              dynamicStates.emplace_back(VK_DYNAMIC_STATE_DEPTH_BIAS);
          }
  
@@ -379,7 +1167,7 @@ index 4fdc4bf..fe25401 100644
          VkPipelineDynamicStateCreateInfo dynamicState = {};
          dynamicState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
          dynamicState.pDynamicStates = dynamicStates.data();
-@@ -1649,7 +1718,7 @@ namespace plume {
+@@ -1653,7 +1719,7 @@ namespace plume {
          pipelineInfo.layout = pipelineLayout->vk;
          pipelineInfo.renderPass = renderPass;
  
@@ -388,7 +1176,7 @@ index 4fdc4bf..fe25401 100644
          if (res != VK_SUCCESS) {
              fprintf(stderr, "vkCreateGraphicsPipelines failed with error code 0x%X.\n", res);
              return;
-@@ -1705,6 +1774,16 @@ namespace plume {
+@@ -1709,6 +1775,16 @@ namespace plume {
  
          subpass.pColorAttachments = !colorReferences.empty() ? colorReferences.data() : nullptr;
          subpass.colorAttachmentCount = uint32_t(colorReferences.size());
@@ -405,7 +1193,7 @@ index 4fdc4bf..fe25401 100644
  
          if (depthTargetFormat != VK_FORMAT_UNDEFINED) {
              depthReference.attachment = uint32_t(attachments.size());
-@@ -2352,11 +2431,17 @@ namespace plume {
+@@ -2356,11 +2432,17 @@ namespace plume {
          createInfo.clipped = VK_TRUE;
          createInfo.oldSwapchain = vk;
  
@@ -424,7 +1212,7 @@ index 4fdc4bf..fe25401 100644
  
          // Store the chosen present mode to identify later whether the swapchain needs to be recreated.
          createdPresentMode = requiredPresentMode;
-@@ -2548,8 +2633,11 @@ namespace plume {
+@@ -2552,8 +2634,11 @@ namespace plume {
              imageViews.emplace_back(colorAttachmentImageView);
  
              if (i == 0) {
@@ -438,7 +1226,7 @@ index 4fdc4bf..fe25401 100644
              }
  
              VkAttachmentReference reference = {};
-@@ -2560,7 +2648,7 @@ namespace plume {
+@@ -2564,7 +2649,7 @@ namespace plume {
              VkAttachmentDescription attachment = {};
              attachment.format = toVk(colorAttachmentFormat);
              attachment.samples = VkSampleCountFlagBits(colorAttachment->desc.multisampling.sampleCount);
@@ -447,7 +1235,7 @@ index 4fdc4bf..fe25401 100644
              attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
              attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
              attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-@@ -2619,6 +2707,16 @@ namespace plume {
+@@ -2623,6 +2708,16 @@ namespace plume {
          subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
          subpass.pColorAttachments = !colorReferences.empty() ? colorReferences.data() : nullptr;
          subpass.colorAttachmentCount = uint32_t(colorReferences.size());
@@ -464,7 +1252,7 @@ index 4fdc4bf..fe25401 100644
  
          if (desc.depthAttachment != nullptr || desc.depthAttachmentView != nullptr) {
              subpass.pDepthStencilAttachment = &depthReference;
-@@ -2636,6 +2734,11 @@ namespace plume {
+@@ -2640,6 +2735,11 @@ namespace plume {
              fprintf(stderr, "vkCreateRenderPass failed with error code 0x%X.\n", res);
              return;
          }
@@ -476,7 +1264,7 @@ index 4fdc4bf..fe25401 100644
          
          VkFramebufferCreateInfo fbInfo = {};
          fbInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-@@ -2658,11 +2761,65 @@ namespace plume {
+@@ -2662,11 +2762,65 @@ namespace plume {
              vkDestroyFramebuffer(device->vk, vk, nullptr);
          }
  
@@ -542,7 +1330,7 @@ index 4fdc4bf..fe25401 100644
      uint32_t VulkanFramebuffer::getWidth() const {
          return width;
      }
-@@ -2685,15 +2842,16 @@ namespace plume {
+@@ -2689,15 +2843,16 @@ namespace plume {
  
      // VulkanQueryPool
  
@@ -561,7 +1349,7 @@ index 4fdc4bf..fe25401 100644
          createInfo.queryCount = queryCount;
          
          VkResult res = vkCreateQueryPool(device->vk, &createInfo, nullptr, &vk);
-@@ -2711,11 +2869,17 @@ namespace plume {
+@@ -2715,11 +2870,17 @@ namespace plume {
  
      void VulkanQueryPool::queryResults() {
  	    VkResult res = vkGetQueryPoolResults(device->vk, vk, 0, uint32_t(results.size()), sizeof(uint64_t) * results.size(), results.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
@@ -580,16 +1368,25 @@ index 4fdc4bf..fe25401 100644
          // Conversion sourced from Godot Engine's Vulkan Rendering Driver.
          auto mult64to128 = [](uint64_t u, uint64_t v, uint64_t &h, uint64_t &l) {
              uint64_t u1 = (u & 0xffffffff);
-@@ -2800,6 +2964,8 @@ namespace plume {
+@@ -2802,8 +2963,16 @@ namespace plume {
+         }
+     }
  
-     void VulkanCommandList::begin() {
+-    void VulkanCommandList::begin() {
++    void VulkanCommandList::resetAhead() {
          vkResetCommandBuffer(vk, 0);
++        resetDone = true;
++    }
++
++    void VulkanCommandList::begin() {
++        if (!resetDone) vkResetCommandBuffer(vk, 0);
++        resetDone = false;
 +        pendingClearMask = 0;
 +        shadingRate = 0;
  
          VkCommandBufferBeginInfo beginInfo = {};
          beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-@@ -2810,6 +2976,11 @@ namespace plume {
+@@ -2814,6 +2983,11 @@ namespace plume {
              fprintf(stderr, "vkBeginCommandBuffer failed with error code 0x%X.\n", res);
              return;
          }
@@ -601,7 +1398,85 @@ index 4fdc4bf..fe25401 100644
      }
  
      void VulkanCommandList::end() {
-@@ -2888,7 +3059,18 @@ namespace plume {
+@@ -2832,6 +3006,43 @@ namespace plume {
+     }
+ 
+     void VulkanCommandList::barriers(RenderBarrierStages stages, const RenderBufferBarrier *bufferBarriers, uint32_t bufferBarriersCount, const RenderTextureBarrier *textureBarriers, uint32_t textureBarriersCount) {
++        recordBarriers(stages, bufferBarriers, bufferBarriersCount, nullptr, textureBarriers, textureBarriersCount, nullptr, nullptr);
++    }
++
++    bool VulkanCommandList::resolveBarriers(RenderBarrierStages stages, const RenderBufferBarrier *bufferBarriers, uint32_t bufferBarriersCount, const RenderTextureBarrier *textureBarriers, uint32_t textureBarriersCount, RenderBarrierStages *bufferOldStages, RenderTextureLayout *textureOldLayouts, RenderBarrierStages *textureOldStages) {
++        for (uint32_t i = 0; i < bufferBarriersCount; i++) {
++            VulkanBuffer *interfaceBuffer = static_cast<VulkanBuffer *>(bufferBarriers[i].buffer);
++            bufferOldStages[i] = interfaceBuffer->barrierStages;
++            interfaceBuffer->barrierStages = stages;
++        }
++
++        for (uint32_t i = 0; i < textureBarriersCount; i++) {
++            VulkanTexture *interfaceTexture = static_cast<VulkanTexture *>(textureBarriers[i].texture);
++            textureOldLayouts[i] = interfaceTexture->textureLayout;
++            textureOldStages[i] = interfaceTexture->barrierStages;
++            interfaceTexture->textureLayout = textureBarriers[i].layout;
++            interfaceTexture->barrierStages = stages;
++        }
++
++        return true;
++    }
++
++    void VulkanCommandList::barriersResolved(RenderBarrierStages stages, const RenderBufferBarrier *bufferBarriers, uint32_t bufferBarriersCount, const RenderBarrierStages *bufferOldStages, const RenderTextureBarrier *textureBarriers, uint32_t textureBarriersCount, const RenderTextureLayout *textureOldLayouts, const RenderBarrierStages *textureOldStages) {
++        recordBarriers(stages, bufferBarriers, bufferBarriersCount, bufferOldStages, textureBarriers, textureBarriersCount, textureOldLayouts, textureOldStages);
++    }
++
++    RenderTextureLayout VulkanCommandList::trackedLayout(const RenderTexture *texture) {
++        return static_cast<const VulkanTexture *>(texture)->textureLayout;
++    }
++
++    void VulkanCommandList::overrideNextCopyLayouts(RenderTextureLayout dstLayout, RenderTextureLayout srcLayout) {
++        copyDstLayout = dstLayout;
++        copySrcLayout = srcLayout;
++    }
++
++    // The old state from the caller (barriersResolved), or from the resources, which then take the new one.
++    void VulkanCommandList::recordBarriers(RenderBarrierStages stages, const RenderBufferBarrier *bufferBarriers, uint32_t bufferBarriersCount, const RenderBarrierStages *bufferOldStages, const RenderTextureBarrier *textureBarriers, uint32_t textureBarriersCount, const RenderTextureLayout *textureOldLayouts, const RenderBarrierStages *textureOldStages) {
++        const bool resolved = (bufferOldStages != nullptr) || (textureOldLayouts != nullptr);
+         assert((bufferBarriersCount == 0) || (bufferBarriers != nullptr));
+         assert((textureBarriersCount == 0) || (textureBarriers != nullptr));
+ 
+@@ -2863,8 +3074,10 @@ namespace plume {
+             bufferMemoryBarrier.offset = 0;
+             bufferMemoryBarrier.size = interfaceBuffer->desc.size;
+             bufferMemoryBarriers.emplace_back(bufferMemoryBarrier);
+-            srcStageMask |= toStageFlags(interfaceBuffer->barrierStages, geometryEnabled, rtEnabled);
+-            interfaceBuffer->barrierStages = stages;
++            srcStageMask |= toStageFlags(resolved ? bufferOldStages[i] : interfaceBuffer->barrierStages, geometryEnabled, rtEnabled);
++            if (!resolved) {
++                interfaceBuffer->barrierStages = stages;
++            }
+         }
+ 
+         for (uint32_t i = 0; i < textureBarriersCount; i++) {
+@@ -2877,22 +3090,35 @@ namespace plume {
+             imageMemoryBarrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT; // TODO
+             imageMemoryBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+             imageMemoryBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+-            imageMemoryBarrier.oldLayout = toImageLayout(interfaceTexture->textureLayout);
++            imageMemoryBarrier.oldLayout = toImageLayout(resolved ? textureOldLayouts[i] : interfaceTexture->textureLayout);
+             imageMemoryBarrier.newLayout = toImageLayout(textureBarrier.layout);
+             imageMemoryBarrier.subresourceRange.levelCount = interfaceTexture->desc.mipLevels;
+             imageMemoryBarrier.subresourceRange.layerCount = interfaceTexture->desc.arraySize;
+             imageMemoryBarrier.subresourceRange.aspectMask = toAspectFlags(interfaceTexture->desc.format, interfaceTexture->desc.flags);
+             imageMemoryBarriers.emplace_back(imageMemoryBarrier);
+-            srcStageMask |= toStageFlags(interfaceTexture->barrierStages, geometryEnabled, rtEnabled);
+-            interfaceTexture->textureLayout = textureBarrier.layout;
+-            interfaceTexture->barrierStages = stages;
++            srcStageMask |= toStageFlags(resolved ? textureOldStages[i] : interfaceTexture->barrierStages, geometryEnabled, rtEnabled);
++            if (!resolved) {
++                interfaceTexture->textureLayout = textureBarrier.layout;
++                interfaceTexture->barrierStages = stages;
++            }
+         }
+         
+         if (bufferMemoryBarriers.empty() && imageMemoryBarriers.empty()) {
              return;
          }
  
@@ -620,7 +1495,7 @@ index 4fdc4bf..fe25401 100644
      }
  
      void VulkanCommandList::dispatch(uint32_t threadGroupCountX, uint32_t threadGroupCountY, uint32_t threadGroupCountZ) {
-@@ -3007,6 +3189,13 @@ namespace plume {
+@@ -3011,6 +3237,13 @@ namespace plume {
          setDescriptorSet(VK_PIPELINE_BIND_POINT_GRAPHICS, activeGraphicsPipelineLayout, descriptorSet, setIndex);
      }
  
@@ -634,7 +1509,7 @@ index 4fdc4bf..fe25401 100644
      void VulkanCommandList::setGraphicsRootDescriptor(RenderBufferReference bufferReference, uint32_t rootDescriptorIndex) {
          assert(false && "Root descriptors are not supported in Vulkan.");
      }
-@@ -3104,6 +3293,7 @@ namespace plume {
+@@ -3108,6 +3341,7 @@ namespace plume {
  
      void VulkanCommandList::setFramebuffer(const RenderFramebuffer *framebuffer) {
          endActiveRenderPass();
@@ -642,7 +1517,7 @@ index 4fdc4bf..fe25401 100644
  
          if (framebuffer != nullptr) {
              const VulkanFramebuffer *interfaceFramebuffer = static_cast<const VulkanFramebuffer *>(framebuffer);
-@@ -3150,6 +3340,16 @@ namespace plume {
+@@ -3154,6 +3388,16 @@ namespace plume {
          assert(attachmentIndex < targetFramebuffer->colorAttachments.size());
          assert((clearRectsCount == 0) || (clearRects != nullptr));
  
@@ -659,7 +1534,7 @@ index 4fdc4bf..fe25401 100644
          checkActiveRenderPass();
  
          thread_local std::vector<VkClearRect> rectVector;
-@@ -3170,6 +3370,19 @@ namespace plume {
+@@ -3174,6 +3418,19 @@ namespace plume {
          assert(targetFramebuffer != nullptr);
          assert((clearRectsCount == 0) || (clearRects != nullptr));
  
@@ -679,7 +1554,83 @@ index 4fdc4bf..fe25401 100644
          checkActiveRenderPass();
  
          thread_local std::vector<VkClearRect> rectVector;
-@@ -3486,6 +3699,8 @@ namespace plume {
+@@ -3208,8 +3465,15 @@ namespace plume {
+         vkCmdCopyBuffer(vk, interfaceSrcBuffer->vk, interfaceDstBuffer->vk, 1, &bufferCopy);
+     }
+ 
++    // The layout a copy or resolve uses for a texture: the caller's (overrideNextCopyLayouts) or the tracked one.
++    static VkImageLayout copyLayout(const VulkanTexture *texture, RenderTextureLayout overrideLayout) {
++        return toImageLayout((overrideLayout != RenderTextureLayout::UNKNOWN) ? overrideLayout : texture->textureLayout);
++    }
++
+     void VulkanCommandList::copyTextureRegion(const RenderTextureCopyLocation &dstLocation, const RenderTextureCopyLocation &srcLocation, uint32_t dstX, uint32_t dstY, uint32_t dstZ, const RenderBox *srcBox) {
+         endActiveRenderPass();
++        const RenderTextureLayout dstOverride = copyDstLayout, srcOverride = copySrcLayout;
++        copyDstLayout = copySrcLayout = RenderTextureLayout::UNKNOWN;
+         
+         assert(dstLocation.type != RenderTextureCopyType::UNKNOWN);
+         assert(srcLocation.type != RenderTextureCopyType::UNKNOWN);
+@@ -3237,7 +3501,7 @@ namespace plume {
+             imageCopy.imageExtent.width = srcLocation.placedFootprint.width;
+             imageCopy.imageExtent.height = srcLocation.placedFootprint.height;
+             imageCopy.imageExtent.depth = srcLocation.placedFootprint.depth;
+-            vkCmdCopyBufferToImage(vk, srcBuffer->vk, dstTexture->vk, toImageLayout(dstTexture->textureLayout), 1, &imageCopy);
++            vkCmdCopyBufferToImage(vk, srcBuffer->vk, dstTexture->vk, copyLayout(dstTexture, dstOverride), 1, &imageCopy);
+         }
+         else if ((dstLocation.type == RenderTextureCopyType::PLACED_FOOTPRINT) && (srcLocation.type == RenderTextureCopyType::SUBRESOURCE)) {
+             assert(dstBuffer != nullptr);
+@@ -3262,7 +3526,7 @@ namespace plume {
+             imageCopy.imageExtent.width = srcBox != nullptr ? uint32_t(srcBox->right - srcBox->left) : std::max(srcTexture->desc.width >> mipLevel, 1U);
+             imageCopy.imageExtent.height = srcBox != nullptr ? uint32_t(srcBox->bottom - srcBox->top) : std::max(srcTexture->desc.height >> mipLevel, 1U);
+             imageCopy.imageExtent.depth = srcBox != nullptr ? uint32_t(srcBox->back - srcBox->front) : std::max(srcTexture->desc.depth >> mipLevel, 1U);
+-            vkCmdCopyImageToBuffer(vk, srcTexture->vk, toImageLayout(srcTexture->textureLayout), dstBuffer->vk, 1, &imageCopy);
++            vkCmdCopyImageToBuffer(vk, srcTexture->vk, copyLayout(srcTexture, srcOverride), dstBuffer->vk, 1, &imageCopy);
+         }
+         else {
+             VkImageCopy imageCopy = {};
+@@ -3295,7 +3559,7 @@ namespace plume {
+                 imageCopy.extent.depth = srcTexture->desc.depth;
+             }
+ 
+-            vkCmdCopyImage(vk, srcTexture->vk, toImageLayout(srcTexture->textureLayout), dstTexture->vk, toImageLayout(dstTexture->textureLayout), 1, &imageCopy);
++            vkCmdCopyImage(vk, srcTexture->vk, copyLayout(srcTexture, srcOverride), dstTexture->vk, copyLayout(dstTexture, dstOverride), 1, &imageCopy);
+         }
+     }
+ 
+@@ -3325,8 +3589,9 @@ namespace plume {
+ 
+         const VulkanTexture *dst = static_cast<const VulkanTexture *>(dstTexture);
+         const VulkanTexture *src = static_cast<const VulkanTexture *>(srcTexture);
+-        VkImageLayout srcLayout = toImageLayout(src->textureLayout);
+-        VkImageLayout dstLayout = toImageLayout(dst->textureLayout);
++        VkImageLayout srcLayout = copyLayout(src, copySrcLayout);
++        VkImageLayout dstLayout = copyLayout(dst, copyDstLayout);
++        copyDstLayout = copySrcLayout = RenderTextureLayout::UNKNOWN;
+         VkImageCopy imageCopy = {};
+         imageCopy.srcSubresource.aspectMask = toAspectFlags(src->desc.format, src->desc.flags);
+         imageCopy.srcSubresource.baseArrayLayer = 0;
+@@ -3355,8 +3620,6 @@ namespace plume {
+     }
+ 
+     void VulkanCommandList::resolveTextureRegion(const RenderTexture *dstTexture, uint32_t dstX, uint32_t dstY, const RenderTexture *srcTexture, const RenderRect *srcRect, RenderResolveMode resolveMode) {
+-        endActiveRenderPass();
+-
+         assert(dstTexture != nullptr);
+         assert(srcTexture != nullptr);
+         assert(resolveMode == RenderResolveMode::AVERAGE && "Vulkan only supports AVERAGE resolve mode.");
+@@ -3366,8 +3629,9 @@ namespace plume {
+ 
+         const VulkanTexture *dst = static_cast<const VulkanTexture *>(dstTexture);
+         const VulkanTexture *src = static_cast<const VulkanTexture *>(srcTexture);
+-        VkImageLayout srcLayout = toImageLayout(src->textureLayout);
+-        VkImageLayout dstLayout = toImageLayout(dst->textureLayout);
++        VkImageLayout srcLayout = copyLayout(src, copySrcLayout);
++        VkImageLayout dstLayout = copyLayout(dst, copyDstLayout);
++        copyDstLayout = copySrcLayout = RenderTextureLayout::UNKNOWN;
+         VkImageResolve imageResolve = {};
+         imageResolve.srcSubresource.aspectMask = toAspectFlags(src->desc.format, src->desc.flags);
+         imageResolve.srcSubresource.baseArrayLayer = 0;
+@@ -3492,6 +3756,8 @@ namespace plume {
      void VulkanCommandList::resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) {
          assert(queryPool != nullptr);
  
@@ -688,7 +1639,7 @@ index 4fdc4bf..fe25401 100644
          const VulkanQueryPool *interfaceQueryPool = static_cast<const VulkanQueryPool *>(queryPool);
          vkCmdResetQueryPool(vk, interfaceQueryPool->vk, queryFirstIndex, queryCount);
      }
-@@ -3497,6 +3712,22 @@ namespace plume {
+@@ -3503,6 +3769,22 @@ namespace plume {
          vkCmdWriteTimestamp(vk, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, interfaceQueryPool->vk, queryIndex);
      }
  
@@ -711,7 +1662,7 @@ index 4fdc4bf..fe25401 100644
      void VulkanCommandList::checkActiveRenderPass() {
          assert(targetFramebuffer != nullptr);
          
-@@ -3507,12 +3738,68 @@ namespace plume {
+@@ -3513,12 +3795,68 @@ namespace plume {
              beginInfo.framebuffer = targetFramebuffer->vk;
              beginInfo.renderArea.extent.width = targetFramebuffer->width;
              beginInfo.renderArea.extent.height = targetFramebuffer->height;
@@ -734,9 +1685,9 @@ index 4fdc4bf..fe25401 100644
 -            activeRenderPass = targetFramebuffer->renderPass;
 +            activeRenderPass = beginInfo.renderPass;
 +            g_statRenderPasses++;
-         }
-     }
- 
++        }
++    }
++
 +    void VulkanCommandList::setFragmentShadingRate(uint32_t width, uint32_t height) {
 +        const uint32_t rate = (width << 4) | height;
 +        if (!queue->device->fragmentShadingRateSupported || rate == shadingRate) {
@@ -760,7 +1711,7 @@ index 4fdc4bf..fe25401 100644
 +        if (clearRectsCount > 1) {
 +            g_statClearsPartial++;
 +            return false;
-+        }
+         }
 +        if (clearRectsCount == 1) {
 +            const RenderRect &r = clearRects[0];
 +            if (r.left <= 0 && r.top <= 0 && r.right >= int32_t(targetFramebuffer->width) && r.bottom >= int32_t(targetFramebuffer->height)) {
@@ -770,8 +1721,8 @@ index 4fdc4bf..fe25401 100644
 +            return false;
 +        }
 +        return true;
-+    }
-+
+     }
+ 
      void VulkanCommandList::endActiveRenderPass() {
 +        if (activeRenderPass == VK_NULL_HANDLE && pendingClearMask != 0 && targetFramebuffer != nullptr) {
 +            // Clears with no draw after them still happen: an empty pass that only clears.
@@ -781,7 +1732,7 @@ index 4fdc4bf..fe25401 100644
          if (activeRenderPass != VK_NULL_HANDLE) {
              vkCmdEndRenderPass(vk);
              activeRenderPass = VK_NULL_HANDLE;
-@@ -3666,7 +3953,22 @@ namespace plume {
+@@ -3672,7 +4010,22 @@ namespace plume {
          assert(fence != nullptr);
  
          VulkanCommandFence *interfaceFence = static_cast<VulkanCommandFence *>(fence);
@@ -805,10 +1756,18 @@ index 4fdc4bf..fe25401 100644
          if (res != VK_SUCCESS) {
              fprintf(stderr, "vkWaitForFences failed with error code 0x%X.\n", res);
              return;
-@@ -3914,6 +4216,14 @@ namespace plume {
-             featuresChain = &portabilityFeatures;
+@@ -3912,6 +4265,22 @@ namespace plume {
+             featuresChain = &bufferDeviceAddressFeatures;
          }
  
++        VkPhysicalDevicePortabilitySubsetFeaturesKHR portabilityFeatures = {};
++        const bool portabilityFound = supportedOptionalExtensions.find(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME) != supportedOptionalExtensions.end();
++        if (portabilityFound) {
++            portabilityFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR;
++            portabilityFeatures.pNext = featuresChain;
++            featuresChain = &portabilityFeatures;
++        }
++
 +        VkPhysicalDeviceFragmentShadingRateFeaturesKHR shadingRateFeatures = {};
 +        const bool shadingRateFound = supportedOptionalExtensions.find(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME) != supportedOptionalExtensions.end() && supportedOptionalExtensions.find(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME) != supportedOptionalExtensions.end();
 +        if (shadingRateFound) {
@@ -820,7 +1779,7 @@ index 4fdc4bf..fe25401 100644
          VkPhysicalDeviceRayTracingPipelineFeaturesKHR rayTracingPipelineFeatures = {};
          VkPhysicalDeviceAccelerationStructureFeaturesKHR accelerationStructureFeatures = {};
          const bool rayTracingFound = (supportedOptionalExtensions.find(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME) != supportedOptionalExtensions.end()) && (supportedOptionalExtensions.find(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) != supportedOptionalExtensions.end());
-@@ -3931,6 +4241,7 @@ namespace plume {
+@@ -3929,6 +4298,7 @@ namespace plume {
          deviceFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
          deviceFeatures.pNext = featuresChain;
          vkGetPhysicalDeviceFeatures2(physicalDevice, &deviceFeatures);
@@ -828,10 +1787,16 @@ index 4fdc4bf..fe25401 100644
  
          // Check for properties.
          if (rayTracingFound) {
-@@ -4001,6 +4312,15 @@ namespace plume {
-             createDeviceChain = &portabilityFeatures;
+@@ -3993,6 +4363,20 @@ namespace plume {
+             bufferDeviceAddressFeatures.pNext = createDeviceChain;
+             createDeviceChain = &bufferDeviceAddressFeatures;
          }
- 
++        
++        if (portabilityFound) {
++            portabilityFeatures.pNext = createDeviceChain;
++            createDeviceChain = &portabilityFeatures;
++        }
++
 +        // Only the per-draw (pipeline/dynamic) rate is used: coarse shading for chosen passes.
 +        fragmentShadingRateSupported = shadingRateFound && shadingRateFeatures.pipelineFragmentShadingRate;
 +        if (fragmentShadingRateSupported) {
@@ -840,11 +1805,10 @@ index 4fdc4bf..fe25401 100644
 +            shadingRateFeatures.pNext = createDeviceChain;
 +            createDeviceChain = &shadingRateFeatures;
 +        }
-+
+ 
          // Retrieve the information for the queue families.
          uint32_t queueFamilyCount = 0;
-         vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &queueFamilyCount, nullptr);
-@@ -4092,6 +4412,22 @@ namespace plume {
+@@ -4085,6 +4469,22 @@ namespace plume {
              }
          }
  
@@ -867,7 +1831,7 @@ index 4fdc4bf..fe25401 100644
          VmaVulkanFunctions vmaFunctions = {};
          vmaFunctions.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
          vmaFunctions.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
-@@ -4120,6 +4456,11 @@ namespace plume {
+@@ -4113,6 +4513,11 @@ namespace plume {
          allocatorInfo.pVulkanFunctions = &vmaFunctions;
          allocatorInfo.instance = renderInterface->instance;
          allocatorInfo.vulkanApiVersion = renderInterface->appInfo.apiVersion;
@@ -879,7 +1843,15 @@ index 4fdc4bf..fe25401 100644
  
          res = vmaCreateAllocator(&allocatorInfo, &allocator);
          if (res != VK_SUCCESS) {
-@@ -4203,12 +4544,22 @@ namespace plume {
+@@ -4160,7 +4565,6 @@ namespace plume {
+         capabilities.preferHDR = memoryHeapSize > (512 * 1024 * 1024);
+         capabilities.dynamicDepthBias = true;
+         capabilities.queryPools = true;
+-        capabilities.packed16BitFormats = true;
+         capabilities.uma = (description.type == RenderDeviceType::INTEGRATED) && hasHostVisibleDeviceLocalMemory;
+         capabilities.gpuUploadHeap = capabilities.uma;
+ 
+@@ -4197,12 +4601,22 @@ namespace plume {
          return std::make_unique<VulkanSampler>(this, desc);
      }
  
@@ -904,7 +1876,7 @@ index 4fdc4bf..fe25401 100644
      }
  
      std::unique_ptr<RenderPipeline> VulkanDevice::createRaytracingPipeline(const RenderRaytracingPipelineDesc &desc, const RenderPipeline *previousPipeline) {
-@@ -4255,6 +4606,10 @@ namespace plume {
+@@ -4249,6 +4663,10 @@ namespace plume {
          return std::make_unique<VulkanQueryPool>(this, queryCount);
      }
  
@@ -915,7 +1887,7 @@ index 4fdc4bf..fe25401 100644
      void VulkanDevice::setBottomLevelASBuildInfo(RenderBottomLevelASBuildInfo &buildInfo, const RenderBottomLevelASMesh *meshes, uint32_t meshCount, bool preferFastBuild, bool preferFastTrace) {
          assert(meshes != nullptr);
          assert(meshCount > 0);
-@@ -4463,6 +4818,11 @@ namespace plume {
+@@ -4457,6 +4875,11 @@ namespace plume {
      void VulkanDevice::release() {
          nullBuffer = nullptr; // force destruction before destroying allocator
  
@@ -927,7 +1899,7 @@ index 4fdc4bf..fe25401 100644
          if (allocator != VK_NULL_HANDLE) {
              vmaDestroyAllocator(allocator);
              allocator = VK_NULL_HANDLE;
-@@ -4495,7 +4855,27 @@ namespace plume {
+@@ -4489,7 +4912,27 @@ namespace plume {
  #else
      VulkanInterface::VulkanInterface() {
  #endif
@@ -955,7 +1927,7 @@ index 4fdc4bf..fe25401 100644
          if (res != VK_SUCCESS) {
              fprintf(stderr, "volkInitialize failed with error code 0x%X.\n", res);
              return;
-@@ -4666,6 +5046,26 @@ namespace plume {
+@@ -4660,6 +5103,26 @@ namespace plume {
          return instance != nullptr;
      }
  
@@ -983,7 +1955,7 @@ index 4fdc4bf..fe25401 100644
  
  #if defined(PLUME_SDL2_VULKAN_ENABLED)
 diff --git a/plume_vulkan.h b/plume_vulkan.h
-index 1d36b12..0de1495 100644
+index 1d36b12..bae4a99 100644
 --- a/plume_vulkan.h
 +++ b/plume_vulkan.h
 @@ -279,14 +279,25 @@ namespace plume {
@@ -1013,7 +1985,7 @@ index 1d36b12..0de1495 100644
          virtual ~VulkanQueryPool() override;
          virtual void queryResults() override;
          virtual const uint64_t *getResults() const override;
-@@ -302,6 +313,11 @@ namespace plume {
+@@ -302,12 +313,25 @@ namespace plume {
          const VulkanPipelineLayout *activeGraphicsPipelineLayout = nullptr;
          const VulkanPipelineLayout *activeRaytracingPipelineLayout = nullptr;
          VkRenderPass activeRenderPass = VK_NULL_HANDLE;
@@ -1025,7 +1997,21 @@ index 1d36b12..0de1495 100644
  
          VulkanCommandList(VulkanCommandQueue *queue);
          ~VulkanCommandList() override;
-@@ -319,6 +335,7 @@ namespace plume {
+         void begin() override;
+         void end() override;
++        void resetAhead() override;
++        bool resetDone = false;
+         void barriers(RenderBarrierStages stages, const RenderBufferBarrier *bufferBarriers, uint32_t bufferBarriersCount, const RenderTextureBarrier *textureBarriers, uint32_t textureBarriersCount) override;
++        bool resolveBarriers(RenderBarrierStages stages, const RenderBufferBarrier *bufferBarriers, uint32_t bufferBarriersCount, const RenderTextureBarrier *textureBarriers, uint32_t textureBarriersCount, RenderBarrierStages *bufferOldStages, RenderTextureLayout *textureOldLayouts, RenderBarrierStages *textureOldStages) override;
++        void barriersResolved(RenderBarrierStages stages, const RenderBufferBarrier *bufferBarriers, uint32_t bufferBarriersCount, const RenderBarrierStages *bufferOldStages, const RenderTextureBarrier *textureBarriers, uint32_t textureBarriersCount, const RenderTextureLayout *textureOldLayouts, const RenderBarrierStages *textureOldStages) override;
++        RenderTextureLayout trackedLayout(const RenderTexture *texture) override;
++        void overrideNextCopyLayouts(RenderTextureLayout dstLayout, RenderTextureLayout srcLayout) override;
++        RenderTextureLayout copyDstLayout = RenderTextureLayout::UNKNOWN, copySrcLayout = RenderTextureLayout::UNKNOWN;
++        void recordBarriers(RenderBarrierStages stages, const RenderBufferBarrier *bufferBarriers, uint32_t bufferBarriersCount, const RenderBarrierStages *bufferOldStages, const RenderTextureBarrier *textureBarriers, uint32_t textureBarriersCount, const RenderTextureLayout *textureOldLayouts, const RenderBarrierStages *textureOldStages);
+         void dispatch(uint32_t threadGroupCountX, uint32_t threadGroupCountY, uint32_t threadGroupCountZ) override;
+         void traceRays(uint32_t width, uint32_t height, uint32_t depth, RenderBufferReference shaderBindingTable, const RenderShaderBindingGroupsInfo &shaderBindingGroupsInfo) override;
+         void drawInstanced(uint32_t vertexCountPerInstance, uint32_t instanceCount, uint32_t startVertexLocation, uint32_t startInstanceLocation) override;
+@@ -319,6 +343,7 @@ namespace plume {
          void setGraphicsPipelineLayout(const RenderPipelineLayout *pipelineLayout) override;
          void setGraphicsPushConstants(uint32_t rangeIndex, const void *data, uint32_t offset = 0, uint32_t size = 0) override;
          void setGraphicsDescriptorSet(RenderDescriptorSet *descriptorSet, uint32_t setIndex) override;
@@ -1033,7 +2019,7 @@ index 1d36b12..0de1495 100644
          void setGraphicsRootDescriptor(RenderBufferReference bufferReference, uint32_t rootDescriptorIndex) override;
          void setRaytracingPipelineLayout(const RenderPipelineLayout *pipelineLayout) override;
          void setRaytracingPushConstants(uint32_t rangeIndex, const void *data, uint32_t offset = 0, uint32_t size = 0) override;
-@@ -342,6 +359,8 @@ namespace plume {
+@@ -342,6 +367,8 @@ namespace plume {
          void discardTexture(const RenderTexture* texture) override;
          void resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) override;
          void writeTimestamp(const RenderQueryPool *queryPool, uint32_t queryIndex) override;
@@ -1042,7 +2028,7 @@ index 1d36b12..0de1495 100644
          void checkActiveRenderPass();
          void endActiveRenderPass();
          void setDescriptorSet(VkPipelineBindPoint bindPoint, const VulkanPipelineLayout *pipelineLayout, const RenderDescriptorSet *descriptorSet, uint32_t setIndex);
-@@ -404,9 +423,11 @@ namespace plume {
+@@ -404,9 +431,11 @@ namespace plume {
  
      struct VulkanDevice : RenderDevice {
          VkDevice vk = VK_NULL_HANDLE;
@@ -1054,7 +2040,7 @@ index 1d36b12..0de1495 100644
          VmaAllocator allocator = VK_NULL_HANDLE;
          uint32_t queueFamilyIndices[3] = {};
          std::vector<VulkanQueueFamily> queueFamilies;
-@@ -416,6 +437,7 @@ namespace plume {
+@@ -416,6 +445,7 @@ namespace plume {
          VkPhysicalDeviceSampleLocationsPropertiesEXT sampleLocationProperties = {};
          std::unique_ptr<RenderBuffer> nullBuffer;
          bool loadStoreOpNoneSupported = false;
@@ -1062,7 +2048,7 @@ index 1d36b12..0de1495 100644
          bool nullDescriptorSupported = false;
  
          VulkanDevice(VulkanInterface *renderInterface, const std::string &preferredDeviceName);
-@@ -436,6 +458,7 @@ namespace plume {
+@@ -436,6 +466,7 @@ namespace plume {
          std::unique_ptr<RenderCommandSemaphore> createCommandSemaphore() override;
          std::unique_ptr<RenderFramebuffer> createFramebuffer(const RenderFramebufferDesc &desc) override;
          std::unique_ptr<RenderQueryPool> createQueryPool(uint32_t queryCount) override;
@@ -1070,7 +2056,7 @@ index 1d36b12..0de1495 100644
          void setBottomLevelASBuildInfo(RenderBottomLevelASBuildInfo &buildInfo, const RenderBottomLevelASMesh *meshes, uint32_t meshCount, bool preferFastBuild, bool preferFastTrace) override;
          void setTopLevelASBuildInfo(RenderTopLevelASBuildInfo &buildInfo, const RenderTopLevelASInstance *instances, uint32_t instanceCount, bool preferFastBuild, bool preferFastTrace) override;
          void setShaderBindingTableInfo(RenderShaderBindingTableInfo &tableInfo, const RenderShaderBindingGroups &groups, const RenderPipeline *pipeline, RenderDescriptorSet **descriptorSets, uint32_t descriptorSetCount) override;
-@@ -466,4 +489,9 @@ namespace plume {
+@@ -466,4 +497,9 @@ namespace plume {
          const std::vector<std::string> &getDeviceNames() const override;
          bool isValid() const;
      };

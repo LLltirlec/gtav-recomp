@@ -23,7 +23,7 @@ Third-party pins (clone these, then apply our patch):
 | Repo | Commit | Our patch |
 |---|---|---|
 | `rexglue/rexglue-sdk` | `f5337cd` (v0.10.0) | `rexglue-sdk-gtav-linux.patch` (all SDK changes, incl. the Windows-era ones) |
-| `renderbag/plume` (recursive submodules) | `0ce184b` | `plume-gtav.patch` |
+| `renderbag/plume` (recursive submodules) | `7b112a685a30fab8534a4d249995514cd9143dab` | `plume-gtav.patch`, then `plume-gtav-residency.patch` |
 | `hedge-dev/XenosRecomp` (recursive submodules; brings `dxc-bin` with Windows `dxc.exe`) | `990d03b` | `xenosrecomp-gtav.patch` |
 | `hedge-dev/UnleashedRecomp` (reference only, `ref/`) | `cf829a9` | — |
 
