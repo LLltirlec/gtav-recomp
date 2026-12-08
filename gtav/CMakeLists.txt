@@ -68,6 +68,7 @@ set(GTAV_SOURCES
     src/script_timer_fix.cpp
     src/pc_controls.cpp
     src/bug_report.cpp
+    src/dlc_install.cpp
     src/frame_limit.cpp
     src/wait_profile.cpp
     src/gpu_fence_wait.cpp

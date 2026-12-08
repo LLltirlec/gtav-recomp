@@ -11,6 +11,7 @@
 #include "native/controls.h"
 #include "pc_controls.h"
 #include "bug_report.h"
+#include "dlc_install.h"
 #include "native/touch_controls.h"
 #include <rex/system/kernel_state.h>
 #include <rex/system/xam/user_profile.h>
@@ -75,6 +76,7 @@ class GtavApp : public rex::ReXApp {
   // GTAV_SHOT_DIR=<dir> [GTAV_SHOT_SECS=<n>, default 30]: every n seconds save the guest
   // output as <dir>/shot_<seconds>.ppm. For checking unattended boots (no screen capture needed).
   void OnPostSetup() override {
+    gtav::dlc::InstallDroppedPackages(user_data_root());
     auto* kernel = runtime()->kernel_state();
     gtav::native::menu::SetAchievementProfile(&kernel->achievements(), kernel->user_profile()->name());
     achievement_notice_ = kernel->achievements().RegisterNotificationCallback(

@@ -65,6 +65,16 @@ Steam Deck: in desktop mode Steam keeps the Deck's controls on its desktop layou
 mouse), so the game sees no controller. Add gtav_launcher to Steam (Add a Non-Steam Game), start it
 from Steam and pick the Gamepad controller layout.
 
+DLC (optional)
+--------------
+Xbox 360 DLC packages for GTA V (the Collector's Edition bonus and the GTA Online updates, which
+add cars and weapons to story mode too) go in <game folder>/data/dlc. Copy the package files (long
+hex names, from the console's Content/0000000000000000/545408A7/00000002) or the whole folder; the
+next start installs them into the game's user data, and later starts skip them. Other files there
+are left alone, and the log says why ([dlc] lines). Once installed, the package files can be
+deleted. The first start after adding DLC asks whether to overwrite the autosave: answer Yes (No
+turns autosaving off).
+
 iPhone (experimental)
 ---------------------
 Play GTA V on an iPhone 12 or newer (iOS 17+). The phone cannot build the game itself, so this
