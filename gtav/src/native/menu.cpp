@@ -388,9 +388,9 @@ void Build(uint32_t fps, double frame_ms) {
                         "Takes effect the next time the game starts.");
     if (std::abs(now - started) > 0.01) ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Restart the game to apply the new resolution.");
   }
-  check("30 fps in vehicles (Xbox handling)", "gtav_vehicle_30fps",
-        "Driving and flying are tuned for the Xbox's 30 fps: above it steering and handling get too fast.\n"
-        "On: vehicles run at 30 fps, on foot the limit above applies.");
+  check("Adaptive vehicle FPS (Xbox handling)", "gtav_vehicle_30fps",
+        "Keeps driving away from the 60 FPS band where vehicles run too fast.\n"
+        "Caps vehicles at 72 or 48 FPS by default, respecting a lower global cap.");
   check("VSync", "gtav_native_vsync", "Wait for the display refresh: no tearing, fps capped at the refresh rate.");
   check("FPS counter", "gtav_native_fps", "Frames per second in the top-left corner.");
   ImGui::Separator();
