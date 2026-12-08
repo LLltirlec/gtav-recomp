@@ -9,6 +9,8 @@
 
 #include <dirent.h>
 
+#include "native/cpu_topology.h"
+
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -25,6 +27,13 @@
 // CPU). Checked every 250 ms, so it is live (--gtav_native_ab=gtav_android_main_prime=true|false).
 REXCVAR_DEFINE_BOOL(gtav_android_main_prime, true, "GTAV",
                     "Android: run the game's main thread on the prime core (the last CPU)");
+
+REXCVAR_DEFINE_BOOL(gtav_android_core_detect, true, "GTAV",
+                    "Android: detect the little CPU cluster from clock speeds (takes effect after restart)");
+
+int gtav::cpu::FirstFastCpu() {
+  return REXCVAR_GET(gtav_android_core_detect) ? DetectFirstFastCpu() : int(sysconf(_SC_NPROCESSORS_CONF)) / 2;
+}
 
 namespace {
 

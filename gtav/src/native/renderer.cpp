@@ -1,4 +1,7 @@
 // gtav - native renderer: render thread, Plume device and the shadow window.
+#if defined(__ANDROID__)
+#include "cpu_topology.h"
+#endif
 
 #include "renderer.h"
 
@@ -112,7 +115,7 @@ static void PinToBigCores() {
   if (n < 4) return;
   cpu_set_t set;
   CPU_ZERO(&set);
-  for (int i = n / 2; i < n - 1; i++) CPU_SET(i, &set);
+  for (int i = gtav::cpu::FirstFastCpu(); i < n - 1; i++) CPU_SET(i, &set);
   sched_setaffinity(0, sizeof(set), &set);
 }
 #else
