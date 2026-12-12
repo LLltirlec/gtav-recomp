@@ -168,7 +168,7 @@ void SetBusy(bool busy) {
   EnableWindow(g_iphone, !busy && IsInstalled(g_root));
   EnableWindow(g_android, !busy && IsInstalled(g_root));
   EnableWindow(g_cancel, busy);
-  EnableWindow(g_play, !busy && IsInstalled(g_root));
+  EnableWindow(g_play, !busy && IsInstalled(g_root) && IsGameCodeCurrent(g_root));
 }
 
 void StartInstall() {
@@ -194,6 +194,22 @@ void StartInstall() {
     WindowUi ui;
     std::wstring error;
     bool ok = RunInstall(g_root, in, ui, &error);
+    PostMessageW(g_wnd, kMsgDone, ok, reinterpret_cast<LPARAM>(new std::wstring(error)));
+  });
+}
+
+// A new version unzipped over an installed game: the game code is built again for it from the
+// installed game files (no discs), started on its own when the launcher opens.
+void StartRebuild() {
+  SetWindowTextW(g_log, L"");
+  g_cancelled = false;
+  g_phone_job = 0;
+  SetBusy(true);
+  if (g_worker.joinable()) g_worker.join();
+  g_worker = std::thread([] {
+    WindowUi ui;
+    std::wstring error;
+    bool ok = RunRebuild(g_root, ui, &error);
     PostMessageW(g_wnd, kMsgDone, ok, reinterpret_cast<LPARAM>(new std::wstring(error)));
   });
 }
@@ -253,7 +269,13 @@ void CreateControls() {
                708, 190, kIdLog);
   LoadInputs();
   SetBusy(false);
-  if (IsInstalled(g_root)) SetWindowTextW(g_stage, L"Installed. Press Play, or Install to redo setup.");
+  if (IsInstalled(g_root) && !IsGameCodeCurrent(g_root)) {
+    AppendLog(L"This is a new version of GTA V recomp: the game code is built again for it from the "
+              L"game files already installed here (no discs needed, a few minutes).");
+    StartRebuild();
+  } else if (IsInstalled(g_root)) {
+    SetWindowTextW(g_stage, L"Installed. Press Play, or Install to redo setup.");
+  }
 }
 
 LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
@@ -423,7 +445,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
   if (cmdline && wcsstr(cmdline, L"--android")) return PhoneUnattended(true);
   bool setup = cmdline && wcsstr(cmdline, L"--setup");
   // The common case: installed, start the game and get out of the way.
-  if (!setup && IsInstalled(g_root) && !(GetKeyState(VK_SHIFT) & 0x8000)) {
+  if (!setup && IsInstalled(g_root) && IsGameCodeCurrent(g_root) && !(GetKeyState(VK_SHIFT) & 0x8000)) {
     std::wstring error;
     if (LaunchGame(g_root, &error)) return 0;
     MessageBoxW(nullptr, error.c_str(), L"GTA V recomp", MB_ICONERROR);

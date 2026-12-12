@@ -364,8 +364,9 @@ void Build(uint32_t fps, double frame_ms) {
     // Supersampling is applied to the 3D passes on top of the game's FXAA.
 #if GTAV_MENU_PHONE
     static constexpr const char* kLabel = "Anti-aliasing";
-    static constexpr double kScales[] = {0.75, 1.0, 1.25, 1.5};
-    static constexpr const char* kNames[] = {"960x540 (faster)", "1280x720 (Xbox)", "1600x900", "1920x1080"};
+    static constexpr double kScales[] = {0.75, 1.0, 1.25, 1.5, 1.75, 2.0};
+    static constexpr const char* kNames[] = {"960x540 (faster)", "1280x720 (Xbox)", "1600x900", "1920x1080",
+                                             "2240x1260", "2560x1440"};
 #else
     static constexpr const char* kLabel = "Resolution / anti-aliasing";
     static constexpr double kScales[] = {0.75, 1.0, 1.25, 1.5, 2.0};

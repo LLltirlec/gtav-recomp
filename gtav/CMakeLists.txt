@@ -66,6 +66,7 @@ set(GTAV_SOURCES
     src/bink_audio_fix.cpp
     src/crash_guards.cpp
     src/script_timer_fix.cpp
+    src/radar_zoom_fix.cpp
     src/pc_controls.cpp
     src/bug_report.cpp
     src/dlc_install.cpp

@@ -431,6 +431,23 @@ class SetupWindow : public InstallUi {
     g.gtk_label_set_text(GTK_LABEL(stage_), IsInstalled(g_root) ? "Installed. Press Play, or Install to redo setup."
                                                                 : "Pick the three inputs, then press Install.");
     g.gtk_widget_show_all(window_);
+    if (IsInstalled(g_root) && !IsGameCodeCurrent(g_root)) StartRebuild();
+  }
+
+  // A new version unzipped over an installed game: the game code is built again for it from the
+  // installed game files (no discs); Install, now Cancel, stops it.
+  void StartRebuild() {
+    Append("This is a new version of GTA V recomp: the game code is built again for it from the game files "
+           "already installed here (no discs needed, a few minutes).");
+    cancelled_ = false;
+    last_ = -1;
+    SetBusy(true);
+    std::thread([this] {
+      std::wstring err;
+      bool ok = RunRebuild(g_root, *this, &err);
+      std::string e = Narrow(err);
+      OnMain([this, ok, e] { Finished(ok, e); });
+    }).detach();
   }
 
   // InstallUi: called on the install thread.
@@ -494,7 +511,7 @@ class SetupWindow : public InstallUi {
     const bool installed = IsInstalled(g_root);
     g.gtk_button_set_label(GTK_BUTTON(install_), busy ? "Cancel" : "Install");
     g.gtk_widget_set_sensitive(install_, !busy || phone_ < 0);
-    g.gtk_widget_set_sensitive(play_, !busy && installed);
+    g.gtk_widget_set_sensitive(play_, !busy && installed && IsGameCodeCurrent(g_root));
     g.gtk_widget_set_sensitive(iphone_, (!busy && installed) || (busy && phone_ == 0));
     g.gtk_widget_set_sensitive(android_, (!busy && installed) || (busy && phone_ == 1));
     g.gtk_button_set_label(GTK_BUTTON(iphone_), busy && phone_ == 0 ? "Cancel" : "Build for iPhone");
@@ -742,7 +759,20 @@ int main(int argc, char** argv) {
   const bool window = !cli && paths.empty();
 
   std::wstring error;
-  if (!setup && IsInstalled(g_root)) {
+  // A new version over an installed game: the setup window rebuilds the game code on its own; with
+  // no window (--cli, or no GTK), it is rebuilt here and the game started.
+  if (!setup && IsInstalled(g_root) && !IsGameCodeCurrent(g_root)) {
+    int code = 0;
+    if (window && RunSetupWindow(game_args, &code)) return code;
+    printf("This is a new version of GTA V recomp: building the game code again from the game files\n"
+           "already installed here (no discs needed, a few minutes).\n");
+    TermUi ui;
+    if (!RunRebuild(g_root, ui, &error)) {
+      fprintf(stderr, "\nRebuild stopped: %s\n", Narrow(error).c_str());
+      return 1;
+    }
+  }
+  if (!setup && IsInstalled(g_root) && IsGameCodeCurrent(g_root)) {
     if (LaunchGame(g_root, &error, game_args)) return 0;
     if (window) {
       ShowError(Narrow(error));

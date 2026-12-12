@@ -254,7 +254,14 @@ REXCVAR_DEFINE_BOOL(gtav_native_resolve_discard, true, "GTAV",
                     "Native renderer: resolve copies over a whole destination do not load its old contents");
 REXCVAR_DEFINE_BOOL(gtav_native_defer_clears, true, "GTAV",
                     "Native renderer: apply resolve clears in the target's next render pass instead of a pass of their own");
-REXCVAR_DEFINE_BOOL(gtav_native_fetch_resolves, false, "GTAV",
+// Android's Adreno drivers draw gray lighting tiles with the copy path (#94).
+// Apple keeps the copy path for steady exposure (#75).
+#ifdef __ANDROID__
+constexpr bool kDefaultFetchResolves = true;
+#else
+constexpr bool kDefaultFetchResolves = false;
+#endif
+REXCVAR_DEFINE_BOOL(gtav_native_fetch_resolves, kDefaultFetchResolves, "GTAV",
                     "Experimental in-pass colour resolves when available (requires input attachments)");
 REXCVAR_DEFINE_INT32(gtav_native_fetch_debug, 0, "GTAV",
                      "Diagnostic: in-pass resolves store 1 magenta, 2 source + red, 3 source with alpha 1, 4 a green clear");
@@ -2711,7 +2718,10 @@ struct Backend::Impl {
       desc.width = desc.height = desc.depth = 1;
       desc.mipLevels = 1;
       desc.arraySize = i == 2 ? 6 : 1;
-      desc.format = RenderFormat::R8_UNORM;
+      // RGBA8, not R8: the Retroid Pocket 5's Adreno 650 driver (09/27/23, Vulkan 1.1) fails to map
+      // an R8 image in gralloc ("No map for format: 0x38") right here, and the record thread crashed
+      // moments later (#123). The views read zero whatever the format.
+      desc.format = RenderFormat::R8G8B8A8_UNORM;
       desc.dimension = i == 1 ? RenderTextureDimension::TEXTURE_3D : RenderTextureDimension::TEXTURE_2D;
       if (i == 2) desc.flags = RenderTextureFlag::CUBE;
       RenderTextureViewDesc view;
@@ -5474,6 +5484,11 @@ struct Backend::Impl {
       case RenderFormat::R8G8B8A8_UNORM: g->mode = 1, g->bpp_log2 = 2; break;
       case RenderFormat::R32_FLOAT: g->mode = 2, g->bpp_log2 = 2; break;
       case RenderFormat::R16G16_FLOAT: g->mode = 3, g->bpp_log2 = 2; break;
+      // The ocean simulation resolves the height field's world offset (UpdateOffset.xy) to a 1x1
+      // 32_32_FLOAT target (0473C000) that the CPU reads to place the height field for buoyancy;
+      // without it swimmers and boats float ~1 m below the drawn water (#105, found by
+      // @link2hearth). Mode 5: mode 4 is the raw 128x128 copy in WriteGuestLayout.
+      case RenderFormat::R32G32_FLOAT: g->mode = 5, g->bpp_log2 = 3; break;
       default: return false;
     }
     const uint32_t* w = r.fetch_words;
