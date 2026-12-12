@@ -110,6 +110,7 @@ class Backend {
   // Metal: the front buffer upscaled to width x height by MetalFX's spatial scaler, as a texture
   // descriptor to present in its place; 0 when not available (Vulkan, an older device).
   uint32_t MetalFxUpscale(plume::RenderCommandList* list, plume::RenderTexture* front, uint32_t width, uint32_t height);
+  bool FrameGenerationEnabled() const;
   // Metal: MetalFX frame generation (--gtav_native_metalfx_framegen), recorded into list after the
   // frame's own lists: the frame between the previous one and this one (front, as shown), its HUD
   // over it. Its descriptor (*texture: the texture), or 0: none this frame.

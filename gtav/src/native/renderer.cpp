@@ -96,7 +96,6 @@ extern std::atomic<bool> g_presentedLog;
 }  // namespace plume
 #endif
 REXCVAR_DECLARE(int32_t, gtav_fps_limit);
-REXCVAR_DECLARE(bool, gtav_native_metalfx_framegen);
 REXCVAR_DECLARE(bool, gtav_native_tv_look);
 REXCVAR_DECLARE(bool, gtav_native_hdr);
 REXCVAR_DECLARE(double, gtav_native_hdr_peak);
@@ -145,12 +144,14 @@ REXCVAR_DEFINE_INT32(gtav_native_ambient_brightness, 45, "GTAV",
                      "Phones: brightness of the --gtav_native_ambient_bars fill, in percent of the frame's");
 #if defined(__APPLE__) && TARGET_OS_IPHONE
 #define GTAV_UPSCALER_DEFAULT 2  // GSR 1: sharp at about bilinear's cost (cooler than MetalFX Spatial)
+#elif defined(__APPLE__)
+#define GTAV_UPSCALER_DEFAULT -1  // GSR 1 fused into the present blit on Metal; bilinear on MoltenVK
 #else
 #define GTAV_UPSCALER_DEFAULT 1
 #endif
 REXCVAR_DEFINE_INT32(gtav_native_upscaler, GTAV_UPSCALER_DEFAULT, "GTAV",
-                     "The upscale of the finished frame to the size it is shown at: 0 bilinear, 1 MetalFX Spatial "
-                     "(Apple), 2 Snapdragon Game Super Resolution 1 (GSR 1, Qualcomm). Live");
+                     "The upscale of the finished frame: -1 automatic (GSR 1 on Metal, bilinear otherwise), "
+                     "0 bilinear, 1 MetalFX Spatial (Apple), 2 Snapdragon Game Super Resolution 1. Live");
 REXCVAR_DEFINE_BOOL(gtav_native_metalfx, true, "GTAV",
                     "Metal (--gtav_native_api=metal): upscale the picture to the screen with MetalFX's spatial "
                     "scaler instead of a bilinear stretch (up to 2x the rendered size)");
@@ -1711,7 +1712,8 @@ class Renderer {
       // Metal: MetalFX upscales the frame to the size it is shown at (up to 2x; the blit stretches
       // what is left), then that is presented in its place.
       uint32_t present_descriptor = front_descriptor;
-      const int32_t upscaler = REXCVAR_GET(gtav_native_metalfx) ? REXCVAR_GET(gtav_native_upscaler) : 0;
+      const int32_t configured_upscaler = REXCVAR_GET(gtav_native_metalfx) ? REXCVAR_GET(gtav_native_upscaler) : 0;
+      const int32_t upscaler = configured_upscaler == -1 ? (g_metal ? 2 : 0) : configured_upscaler;
       if (g_metal && backend_ok_ && upscaler == 1 && upscale) {
         float sw = float(w), sh = float(h);
 #if defined(__ANDROID__) || defined(__APPLE__)
@@ -1777,7 +1779,7 @@ class Renderer {
 
   // MetalFX frame generation (--gtav_native_metalfx_framegen): before the game's frame, the frame
   // between it and the previous one goes to the window, in a command list and present of its own.
-  void PresentGenerated(uint32_t slot, plume::RenderTexture* front, ImDrawData* menu_data) {
+  bool PresentGenerated(uint32_t slot, plume::RenderTexture* front, ImDrawData* menu_data) {
     auto now = std::chrono::steady_clock::now();
     float dt = framegen_last_.time_since_epoch().count()
                    ? float(std::chrono::duration<double>(now - framegen_last_).count())
@@ -1811,7 +1813,7 @@ class Renderer {
         const plume::RenderCommandList* l = list;
         queue_cmd_->executeCommandLists(&l, 1, nullptr, 0, nullptr, 0, nullptr);
       });
-      return;
+      return false;
     }
     plume::RenderTexture* target = swapchain_->getTexture(image);
     list->barriers(plume::RenderBarrierStage::GRAPHICS,
@@ -1832,6 +1834,7 @@ class Renderer {
       swapchain_->present(image, &sg, 1);
     });
     fps_frames_++;
+    return true;
   }
 
   // The main display's refresh rate (Hz; 60 when unknown).
@@ -2079,9 +2082,9 @@ class Renderer {
       double frame_ms = fps_value_ ? 1000.0 / fps_value_ : 0.0;
       menu_data = menu::Frame(mw, mh, fps_value_, frame_ms, PendingShaders() + backend_.Preparing());
     }
-    const bool framegen = front && g_metal && backend_ok_ && REXCVAR_GET(gtav_native_metalfx_framegen);
     generated_descriptor_ = 0;
-    if (framegen) PresentGenerated(slot, front, menu_data);
+    const bool framegen = front && backend_ok_ && backend_.FrameGenerationEnabled() &&
+                          PresentGenerated(slot, front, menu_data);
     uint32_t image = 0;
     list_ = present_lists_[slot][pair_[slot]].get();
     list_->begin();

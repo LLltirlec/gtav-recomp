@@ -59,9 +59,25 @@
      }
  
      std::unique_ptr<RenderTextureView> MetalTexture::createTextureView(const RenderTextureViewDesc &desc) const {
-@@ -2075,6 +2080,12 @@
-         // We grab the underlying drawable because we might've acquired a new one by now and the old one would have been released.
-         CA::MetalDrawable *drawableMtl = drawable.mtl->retain();
+@@ -2056,7 +2061,7 @@
+         assert(layer != nullptr && "Cannot present without a valid layer.");
+
+         MetalAutoreleasePool releasePool;
+-        const MetalDrawable &drawable = drawables[textureIndex];
++        MetalDrawable &drawable = drawables[textureIndex];
+         assert(drawable.mtl != nullptr && "Cannot present without a valid drawable.");
+
+         // Create a new command buffer just for presenting
+@@ -2072,9 +2077,17 @@
+         const uint64_t presentId = ++currentPresentId;
+
+         // According to Apple, presenting via scheduled handler is more performant than using the presentDrawable method.
+-        // We grab the underlying drawable because we might've acquired a new one by now and the old one would have been released.
+-        CA::MetalDrawable *drawableMtl = drawable.mtl->retain();
++        // Transfer the slot's reference to the present buffer. Recording can reuse the slot
++        // while this drawable stays alive until the GPU completes the present.
++        CA::MetalDrawable *drawableMtl = drawable.mtl;
++        drawable.mtl = nullptr;
          const double minimumDuration = presentMinimumDuration;
 +        if (g_presentedLog.load(std::memory_order_relaxed)) {
 +            drawableMtl->addPresentedHandler([](MTL::Drawable *d) {
@@ -72,29 +88,89 @@
          presentBuffer->addScheduledHandler([drawableMtl, minimumDuration](MTL::CommandBuffer* cmdBuffer) {
              if (minimumDuration > 0) {
                  drawableMtl->presentAfterMinimumDuration(minimumDuration); // gtav: paced on the refresh grid
-@@ -2084,6 +2095,11 @@
+@@ -2084,7 +2097,11 @@
          });
- 
+
          presentBuffer->addCompletedHandler([drawableMtl, presentId, this](MTL::CommandBuffer* cmdBuffer) {
+-            currentAvailableDrawableIndex = (currentAvailableDrawableIndex + 1) % MAX_DRAWABLES;
 +            if (g_presentedLog.load(std::memory_order_relaxed)) {  // (when the frame could first be shown)
 +                const double ready = double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1e9;
 +                std::lock_guard lock(g_presentedMutex);
 +                if (g_readyTimes.size() < 100000) g_readyTimes.push_back(ready);
 +            }
-             currentAvailableDrawableIndex = (currentAvailableDrawableIndex + 1) % MAX_DRAWABLES;
              drawableMtl->release();
- 
-@@ -3950,6 +3966,10 @@
- 
-         // Create a new command buffer to encode the wait semaphores into
+
+             {
+@@ -2167,6 +2184,11 @@
+         assert(signalSemaphore != nullptr);
+         assert(textureIndex != nullptr);
+         assert(*textureIndex < MAX_DRAWABLES);
++
++        MetalDrawable &drawable = drawables[currentAvailableDrawableIndex];
++        if (drawable.mtl != nullptr) {
++            return false;
++        }
+
+         // Create a command buffer just to encode the signal
          MetalAutoreleasePool releasePool;
+@@ -2183,20 +2205,14 @@
+             return false;
+         }
+
+-        // Set the texture index and drawable data
++        // Reserve this slot on the recording thread, even while the previous frame is still in flight.
+         *textureIndex = currentAvailableDrawableIndex;
+-        MetalDrawable &drawable = drawables[currentAvailableDrawableIndex];
++        currentAvailableDrawableIndex = (currentAvailableDrawableIndex + 1) % MAX_DRAWABLES;
+         drawable.desc.width = width;
+         drawable.desc.height = height;
+         drawable.desc.flags = RenderTextureFlag::RENDER_TARGET;
+         drawable.desc.format = mapRenderFormat(nextDrawable->texture()->pixelFormat());
+-        if (drawable.mtl) {
+-            // Release our reference before replacing.
+-            drawable.mtl->release();
+-        }
+-        drawable.mtl = nextDrawable;
+-
+-        drawable.mtl->retain();
++        drawable.mtl = nextDrawable->retain();
+
+         return true;
+     }
+@@ -3965,18 +3981,21 @@
+         assert(commandLists != nullptr);
+         assert(commandListCount > 0);
+
+-        // Create a new command buffer to encode the wait semaphores into
+-        MetalAutoreleasePool releasePool;
+-        MTL::CommandBuffer* cmdBuffer = mtl->commandBufferWithUnretainedReferences();
+-        cmdBuffer->setLabel(MTLSTR("Wait Command Buffer"));
+-        cmdBuffer->enqueue();
+-
+-        for (uint32_t i = 0; i < waitSemaphoreCount; i++) {
+-            MetalCommandSemaphore *interfaceSemaphore = static_cast<MetalCommandSemaphore *>(waitSemaphores[i]);
+-            cmdBuffer->encodeWait(interfaceSemaphore->mtl, interfaceSemaphore->mtlEventValue++);
+-        }
+-
+-        cmdBuffer->commit();
++        MetalAutoreleasePool releasePool;
 +        {
 +            std::lock_guard lock(device->resourcesMutex);
 +            device->flushRetiredResources();
 +        }
-         MTL::CommandBuffer* cmdBuffer = mtl->commandBufferWithUnretainedReferences();
-         cmdBuffer->setLabel(MTLSTR("Wait Command Buffer"));
-         cmdBuffer->enqueue();
++        if (waitSemaphoreCount != 0) {
++            MTL::CommandBuffer* cmdBuffer = mtl->commandBufferWithUnretainedReferences();
++            cmdBuffer->setLabel(MTLSTR("Wait Command Buffer"));
++            cmdBuffer->enqueue();
++            for (uint32_t i = 0; i < waitSemaphoreCount; i++) {
++                MetalCommandSemaphore *interfaceSemaphore = static_cast<MetalCommandSemaphore *>(waitSemaphores[i]);
++                cmdBuffer->encodeWait(interfaceSemaphore->mtl, interfaceSemaphore->mtlEventValue++);
++            }
++            cmdBuffer->commit();
++        }
+
+         // Commit all command lists except the last one
+
 @@ -4447,8 +4467,11 @@
              if (residencySet != nullptr) {
                  residencySet->addAllocation(resource);

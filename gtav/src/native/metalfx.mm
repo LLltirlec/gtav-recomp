@@ -154,6 +154,13 @@ bool TemporalScale(plume::RenderCommandList* list, const TemporalInputs& in) {
   return true;
 }
 
+bool FrameInterpolationAvailable() {
+#ifdef GTAV_HAS_METALFX_FRAME_INTERPOLATION
+  if (@available(macOS 26.0, iOS 26.0, *)) return true;
+#endif
+  return false;
+}
+
 bool Interpolate(plume::RenderCommandList* list, const InterpolateInputs& in) {
 #ifdef GTAV_HAS_METALFX_FRAME_INTERPOLATION
   std::lock_guard lock(g_mutex);

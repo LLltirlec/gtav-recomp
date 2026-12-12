@@ -463,8 +463,8 @@ REXCVAR_DEFINE_BOOL(gtav_native_compute_resolves, false, "GTAV",
 #define GTAV_COPY_RESOLVES_DEFAULT false
 #endif
 REXCVAR_DEFINE_BOOL(gtav_native_copy_resolves, GTAV_COPY_RESOLVES_DEFAULT, "GTAV",
-                    "Native renderer: a colour resolve between two textures of the same host format is an image "
-                    "copy instead of a render pass with one draw (live)");
+                    "Native renderer: use image copies for colour resolves that need no conversion "
+                    "(enabled by default in native Metal, live override)");
 REXCVAR_DEFINE_BOOL(gtav_native_hold_lost_frames, true, "GTAV",
                     "Show the previous frame again instead of a frame that lost draws to pipelines still "
                     "compiling");
@@ -9486,6 +9486,7 @@ struct Backend::Impl {
   static constexpr uint32_t kFetchDests = 4096;
   bool fetch_resolves = false;      // available (macOS, unless GTAV_NATIVE_FETCH_RESOLVE=0 at start)
   bool use_fetch_resolves = false;  // --gtav_native_fetch_resolves (live)
+  bool copy_resolves = false;       // --gtav_native_copy_resolves (live)
   std::unique_ptr<RenderShader> fetch_vs, fetch_ps[4];
   std::unique_ptr<RenderDescriptorSet> fetch_dest_set;  // storage views of the resolve textures
   std::unique_ptr<RenderPipelineLayout> fetch_layout;
@@ -9919,6 +9920,7 @@ struct Backend::Impl {
                              uint32_t(dst_format), px, py, rc.dest_level, rc.dest_face, rc.flags,
                              writeback_resolves && !depth_resolve ? " +writeback" : "");
     uint32_t src_descriptor = src->descriptor;
+    RenderTexture* copy_source = src->texture.get();
     if (shader_copy && !depth_resolve && src->msaa) {
       RenderTarget& scratch = MsaaScratch(src);
       Transition(list, src->texture.get(), RenderTextureLayout::RESOLVE_SOURCE);
@@ -9927,6 +9929,7 @@ struct Backend::Impl {
       list->resolveTextureRegion(scratch.texture.get(), x1, y1, src->texture.get(), &rect);
       Transition(list, scratch.texture.get(), RenderTextureLayout::SHADER_READ);
       src_descriptor = scratch.descriptor;
+      copy_source = scratch.texture.get();
     }
     const float copy_scale = depth_resolve ? 1.0f : ResolveScale(src->format, dst_format, rc.flags);
     bool in_pass = false;
@@ -9949,13 +9952,11 @@ struct Backend::Impl {
     } else if (shader_copy && !depth_resolve && REXCVAR_GET(gtav_native_skip_resolves) > 0 &&
                (x2 - x1) * (y2 - y1) >= uint32_t(REXCVAR_GET(gtav_native_skip_resolves))) {
       // timing experiment only: the destination keeps stale contents
-    } else if (shader_copy && !depth_resolve && !src->msaa && src->format == dst_format && copy_scale == 1.0f && !dumping &&
-               REXCVAR_GET(gtav_native_copy_resolves) &&
+    } else if (shader_copy && !depth_resolve && copy_resolves && !dumping &&
+               (!src->msaa || (g_metal && s == 1.0f)) && src->format == dst_format && copy_scale == 1.0f &&
                !(IsFixed10(uint32_t(regs::Color(r, int(source)).format)) && src->float_data)) {
-      // Same host format and nothing to convert (the copy shader would load each texel and store
-      // it): an image copy. No render pass on the destination, no pipeline, descriptor sets or
-      // draw: on the S23 FE a resolve pass cost the record thread ~60 us, 44 of the 64 resolves of
-      // an open-world frame are of this kind.
+      // Metal can also copy the single-sampled scratch into the destination face or mip.
+      // Identical host formats and scale need only a blit, including for partial rectangles.
       const int32_t sx1 = Sc(int32_t(x1), s), sy1 = Sc(int32_t(y1), s), sx2 = Sc(int32_t(x2), s),
                     sy2 = Sc(int32_t(y2), s), spx = Sc(int32_t(px), s), spy = Sc(int32_t(py), s);
       const int32_t src_w = int32_t(Sz(src->width, s)), src_h = int32_t(Sz(src->height, s));
@@ -9964,13 +9965,13 @@ struct Backend::Impl {
       const int32_t w = std::min({sx2 - sx1, src_w - sx1, dst_w - spx}),
                     h = std::min({sy2 - sy1, src_h - sy1, dst_h - spy});
       if (w > 0 && h > 0) {
-        Transition(list, src->texture.get(), RenderTextureLayout::COPY_SOURCE);
+        Transition(list, copy_source, RenderTextureLayout::COPY_SOURCE);
         Transition(list, dst.texture.get(), RenderTextureLayout::COPY_DEST);
         if (pass_times) PassStamp(list, fmt::format("resolve image copy {}x{}", x2 - x1, y2 - y1));
         pass_end = "resolve copy";
         RenderBox box{sx1, sy1, sx1 + w, sy1 + h, 0, 1};
         list->copyTextureRegion(RenderTextureCopyLocation::Subresource(dst.texture.get(), rc.dest_level, rc.dest_face),
-                                RenderTextureCopyLocation::Subresource(src->texture.get()), uint32_t(spx),
+                                RenderTextureCopyLocation::Subresource(copy_source), uint32_t(spx),
                                 uint32_t(spy), 0, &box);
         stat_copy_resolves++;
       }
@@ -10310,7 +10311,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   s.taa.gbuffer_stencil = 0;
   s.fg.captured = false;
   s.fg.hudless_command = ~size_t(0);
-  if ((s.taa.active && REXCVAR_GET(gtav_native_metalfx_framegen) && !s.fg.failed) || s.fg.for_hdr) {
+  if ((s.taa.active && FrameGenerationEnabled()) || s.fg.for_hdr) {
     size_t last = ~size_t(0), before = ~size_t(0);
     for (size_t ci = s.taa.active ? s.taa.resolve_command + 1 : 0; ci < f.commands.size(); ci++) {
       if (f.commands[ci].kind != CommandKind::kResolve) continue;
@@ -10617,6 +10618,8 @@ void Backend::BeginFrame(uint32_t slot) {
   impl_->slot = slot;
   impl_->defer_clears = REXCVAR_GET(gtav_native_defer_clears);
   impl_->use_fetch_resolves = REXCVAR_GET(gtav_native_fetch_resolves);
+  impl_->copy_resolves = REXCVAR_GET(gtav_native_copy_resolves) ||
+                         (g_metal && rex::cvar::GetFlagSource("gtav_native_copy_resolves") == rex::cvar::Source::kDefault);
   impl_->fragment_barriers = REXCVAR_GET(gtav_native_fragment_barriers);
   impl_->slot_targets = REXCVAR_GET(gtav_native_slot_targets);  // live; EndFrame swaps the same way
   impl_->SwapFrameState(impl_->parked[slot]);
@@ -10867,6 +10870,11 @@ std::string Backend::CaptureReport() {
                      s.taa.output_width, s.taa.reset, s.fg.captured ? "HUD-less copy taken" : "off");
   out += fmt::format("tile split row {}\n", s.tile_split);
   return out;
+}
+
+bool Backend::FrameGenerationEnabled() const {
+  return g_metal && REXCVAR_GET(gtav_native_metalfx_framegen) && !impl_->fg.failed &&
+         metalfx::FrameInterpolationAvailable();
 }
 
 uint32_t Backend::FrameGen(RenderCommandList* list, RenderTexture* front, float delta_time, RenderTexture** texture) {

@@ -4143,6 +4143,19 @@ index 1fda053..7c65432 100644
    return X_STATUS_SUCCESS;
  }
  
+diff --git a/src/kernel/xam/xam_user.cpp b/src/kernel/xam/xam_user.cpp
+index 8778066..45162d9 100644
+--- a/src/kernel/xam/xam_user.cpp
++++ b/src/kernel/xam/xam_user.cpp
+@@ -28,7 +28,7 @@
+ #include <rex/system/xthread.h>
+ #include <rex/system/xtypes.h>
+
+-REXCVAR_DEFINE_UINT32(user_language, 1, "Kernel", "User's language ID");
++REXCVAR_DEFINE_UINT32(user_language, 12, "Kernel", "User's language ID");
+
+ namespace rex {
+ namespace kernel {
 diff --git a/src/system/gpu_plugin_loader.cpp b/src/system/gpu_plugin_loader.cpp
 index 754fa13..b1006d6 100644
 --- a/src/system/gpu_plugin_loader.cpp

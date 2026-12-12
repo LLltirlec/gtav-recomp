@@ -54,10 +54,12 @@ bool SpatialUpscale(plume::RenderCommandList* list, plume::RenderTexture* src, u
                     uint32_t src_height, plume::RenderTexture* dst, bool hdr_scene = false);
 
 bool TemporalScale(plume::RenderCommandList* list, const TemporalInputs& in);
+bool FrameInterpolationAvailable();
 bool Interpolate(plume::RenderCommandList* list, const InterpolateInputs& in);
 #else
 inline bool SupportsBC() { return false; }
 inline bool TemporalScale(plume::RenderCommandList*, const TemporalInputs&) { return false; }
+inline bool FrameInterpolationAvailable() { return false; }
 inline bool Interpolate(plume::RenderCommandList*, const InterpolateInputs&) { return false; }
 inline bool SpatialUpscale(plume::RenderCommandList*, plume::RenderTexture*, uint32_t, uint32_t,
                            plume::RenderTexture*, bool = false) {
