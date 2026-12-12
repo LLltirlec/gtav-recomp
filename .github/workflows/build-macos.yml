@@ -67,9 +67,26 @@ jobs:
       - name: Build and package GTAV.app
         shell: bash
         run: |
-          tools/release/build_release_macos.sh \
+          set -o pipefail
+          log="$RUNNER_TEMP/gtav-build.log"
+          if ! tools/release/build_release_macos.sh \
             "$RUNNER_TEMP/gtav-recomp-macos-arm64" \
-            "$RUNNER_TEMP/llvm" "$RUNNER_TEMP/licenses" --zip
+            "$RUNNER_TEMP/llvm" "$RUNNER_TEMP/licenses" --zip 2>&1 | tee "$log"; then
+            python3 - "$log" <<'PYTHON'
+          import re
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8", errors="replace") as log:
+              lines = log.read().splitlines()
+          errors = re.compile(r"CMake Error|(?:fatal )?error:|Undefined symbols|^ld:|Traceback|Assertion failed")
+          matches = [i for i, line in enumerate(lines) if errors.search(line)]
+          context = sorted({n for i in matches[:12] for n in range(max(0, i - 1), min(len(lines), i + 4))})
+          excerpt = [lines[i][:480] for i in context] if context else [line[:480] for line in lines[-22:]]
+          message = "\n".join(excerpt)[:12000].replace("%", "%25").replace("\n", "%0A").replace("\r", "%0D")
+          print(f"::error title=macOS build diagnostic::{message}")
+          PYTHON
+            exit 1
+          fi
 
       - name: Upload macOS package
         uses: actions/upload-artifact@v4
