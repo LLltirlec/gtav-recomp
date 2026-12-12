@@ -46,9 +46,6 @@ import java.util.zip.ZipInputStream;
  */
 public class SetupActivity extends Activity {
     private static final String TAG = "GtavSetup";
-    static {
-        System.loadLibrary("gtav_setup");
-    }
 
     private native String nativeInstall(String home, String expected, String disc1, String disc2, String tu);
     private static native boolean nativeIsDataInstalled(String home);
@@ -75,6 +72,12 @@ public class SetupActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        String cpu = cpuProblem();
+        if (cpu != null) {
+            setContentView(text(cpu, 16));
+            return;
+        }
+        System.loadLibrary("gtav_setup");
         prefs = getSharedPreferences("setup", MODE_PRIVATE);
         if (!GameActivity.isReleaseLayout(this)) {
             // Developer APK (game code inside libmain.so, files pushed with adb): no setup.
@@ -236,6 +239,33 @@ public class SetupActivity extends Activity {
         t.setTextColor(Color.WHITE);
         t.setPadding(0, 8, 0, 4);
         return t;
+    }
+
+    /**
+     * null when this phone's CPU runs the game, else why not. The game (and the libraries in this
+     * APK) are built for ARMv8.2 with LSE atomics, RCpc and dot product (Snapdragon 845 or newer):
+     * on older cores (Snapdragon 685: Cortex-A73/A53, ARMv8.0) the game stopped at its first such
+     * instruction with SIGILL while starting (#38).
+     */
+    static String cpuProblem() {
+        boolean any = false;
+        java.util.Set<String> missing = new java.util.TreeSet<>();
+        try (BufferedReader r = new BufferedReader(new FileReader("/proc/cpuinfo"))) {
+            String line;
+            while ((line = r.readLine()) != null) {
+                if (!line.startsWith("Features")) continue;
+                any = true;
+                java.util.Set<String> have = new java.util.HashSet<>(
+                    java.util.Arrays.asList(line.substring(line.indexOf(':') + 1).trim().split("\\s+")));
+                for (String f : new String[] {"atomics", "lrcpc", "asimddp"})
+                    if (!have.contains(f)) missing.add(f);
+            }
+        } catch (Exception e) {
+            return null;  // cannot tell: let it try
+        }
+        if (!any || missing.isEmpty()) return null;
+        return "This phone's processor is too old for the game: it needs ARMv8.2 cores (Snapdragon 845 or "
+            + "newer) and lacks " + String.join(", ", missing) + ". The game cannot run on this phone.";
     }
 
     private void refresh() {

@@ -404,10 +404,26 @@ class Renderer {
   static inline bool win_mouse_locked_ = false;   // window thread: pointer hidden + clipped (mouse look)
   // --mnk_mouse: hide the pointer and pin it to the window's centre while the game window is in
   // front and the menu is closed; raw input (WM_INPUT) carries the motion.
+  // Raw mouse input goes to one window per process. The SDK's SDL window takes it for SDL's input
+  // thread when mouse look starts there (SDL_SetWindowRelativeMouseMode) and removes it when that
+  // stops: WM_INPUT then never reaches this window and the camera does not turn, while the buttons
+  // (window messages) still work (#93, #89). While the pointer is locked it is claimed back.
+  static void ClaimRawMouse(HWND hwnd) {
+    RAWINPUTDEVICE list[16];
+    UINT n = 16;
+    const UINT got = GetRegisteredRawInputDevices(list, &n, sizeof(RAWINPUTDEVICE));
+    if (got != UINT(-1))
+      for (UINT i = 0; i < got; i++)
+        if (list[i].usUsagePage == 0x01 && list[i].usUsage == 0x02 && list[i].hwndTarget == hwnd) return;
+    RAWINPUTDEVICE mouse{0x01, 0x02, 0, hwnd};
+    RegisterRawInputDevices(&mouse, 1, sizeof(mouse));
+  }
+
   static void UpdateWinMouseLock(HWND hwnd) {
     const bool want = MnkMode() && rex::cvar::GetFlagByName("mnk_mouse") == "true" && !menu::IsOpen() &&
                       GetForegroundWindow() == hwnd && !IsIconic(hwnd);
     if (want) {
+      ClaimRawMouse(hwnd);
       RECT rc;
       GetClientRect(hwnd, &rc);
       POINT c{(rc.right - rc.left) / 2, (rc.bottom - rc.top) / 2};
@@ -778,6 +794,100 @@ class Renderer {
     SDL_PushEvent(&copy);
   }
 
+  // Delay Control until we know if it belongs to the mouse release chord. A standalone tap
+  // stays down for 100 ms so the guest sees a stick click across frame boundaries.
+  enum class CtrlState { kIdle, kPending, kForwarded, kChord, kTap };
+  struct CtrlPress {
+    CtrlState state;
+    SDL_Event down;
+    uint64_t generation;
+  };
+  struct DelayedCtrlUp {
+    SDL_Event up;
+    unsigned side;
+    uint64_t generation;
+  };
+  static inline std::mutex ctrl_mutex_;
+  static inline CtrlPress ctrl_[2]{};
+
+  static void ReleaseCtrl(CtrlPress& ctrl) {
+    if (ctrl.state == CtrlState::kForwarded || ctrl.state == CtrlState::kTap) {
+      SDL_Event up = ctrl.down;
+      up.type = SDL_EVENT_KEY_UP;
+      up.key.down = false;
+      up.key.timestamp = SDL_GetTicksNS();
+      ForwardToSdk(&up);
+    }
+    ctrl.state = CtrlState::kIdle;
+    ++ctrl.generation;
+  }
+
+  static void SendDelayedCtrlUp(void* userdata) {
+    const std::unique_ptr<DelayedCtrlUp> released(static_cast<DelayedCtrlUp*>(userdata));
+    {
+      std::lock_guard lock(ctrl_mutex_);
+      auto& ctrl = ctrl_[released->side];
+      if (ctrl.state != CtrlState::kTap || ctrl.generation != released->generation) return;
+      ctrl.state = CtrlState::kIdle;
+    }
+    released->up.key.timestamp = SDL_GetTicksNS();
+    ForwardToSdk(&released->up);
+  }
+
+  static Uint32 ScheduleCtrlUp(void* userdata, SDL_TimerID, Uint32) {
+    // SDL_PushEvent takes the event-watch lock. Deliver on the event thread so a timer can't
+    // take that lock while the event watch is forwarding a newer Control press.
+    if (!SDL_RunOnMainThread(SendDelayedCtrlUp, userdata, false)) SendDelayedCtrlUp(userdata);
+    return 0;
+  }
+
+  static void ForwardInput(const SDL_Event* e) {
+    if (e->type == SDL_EVENT_WINDOW_FOCUS_LOST && e->window.windowID == native_window_id_) {
+      std::lock_guard lock(ctrl_mutex_);
+      for (auto& ctrl : ctrl_) ReleaseCtrl(ctrl);
+    }
+    const bool key = e->type == SDL_EVENT_KEY_DOWN || e->type == SDL_EVENT_KEY_UP;
+    if (!key || e->key.windowID != native_window_id_ || !MnkMode()) {
+      ForwardToSdk(e);
+      return;
+    }
+    const bool down = e->type == SDL_EVENT_KEY_DOWN;
+    const auto code = e->key.scancode;
+    std::lock_guard lock(ctrl_mutex_);
+    if (code == SDL_SCANCODE_LCTRL || code == SDL_SCANCODE_RCTRL) {
+      const unsigned side = code == SDL_SCANCODE_RCTRL;
+      auto& ctrl = ctrl_[side];
+      if (down && !e->key.repeat) {
+        ReleaseCtrl(ctrl);
+        ctrl.down = *e;
+        ctrl.state = IsReleaseChord(e->key) ? CtrlState::kChord : CtrlState::kPending;
+      } else if (!down) {
+        if (ctrl.state == CtrlState::kPending) {
+          ctrl.state = CtrlState::kTap;
+          ForwardToSdk(&ctrl.down);
+          auto up = std::make_unique<DelayedCtrlUp>(DelayedCtrlUp{*e, side, ctrl.generation});
+          if (SDL_AddTimer(100, ScheduleCtrlUp, up.get())) {
+            up.release();
+          } else {
+            ReleaseCtrl(ctrl);
+          }
+        } else {
+          ReleaseCtrl(ctrl);
+        }
+      }
+      return;
+    }
+    if (down) {
+      const bool chord = IsReleaseChord(e->key);
+      for (auto& ctrl : ctrl_) {
+        if (ctrl.state != CtrlState::kPending) continue;
+        ctrl.state = chord ? CtrlState::kChord : CtrlState::kForwarded;
+        if (!chord) ForwardToSdk(&ctrl.down);
+      }
+    }
+    ForwardToSdk(e);
+  }
+
   // --mnk_mouse: mouse look needs the pointer locked to the native window (the SDK locks its
   // hidden one). Released while the menu is open or the window is in the background.
   // Control+Command (Linux: Ctrl+Super) gives the pointer back to the desktop, as in VMware Fusion
@@ -854,10 +964,12 @@ class Renderer {
 
   bool Init() {
     PruneDiagnostics();
-#ifdef __ANDROID__
-    // Plume reports its Vulkan failures on stderr, which Android discards.
-    std::freopen((ExeDir() / "logs" / "stderr.txt").string().c_str(), "w", stderr);
-    std::setvbuf(stderr, nullptr, _IONBF, 0);
+#if defined(__ANDROID__) || defined(_WIN32)
+    // Plume reports swap chain and device failures on stderr.
+    std::error_code log_error;
+    std::filesystem::create_directories(ExeDir() / "logs", log_error);
+    if (std::freopen((ExeDir() / "logs" / "stderr.txt").string().c_str(), "w", stderr))
+      std::setvbuf(stderr, nullptr, _IONBF, 0);
 #endif
 #ifdef _WIN32
     if (!CreateNativeWindow()) return false;
@@ -1040,7 +1152,7 @@ class Renderer {
 #endif
                 MenuInput(e);
 #if !defined(__ANDROID__) && !(defined(__APPLE__) && TARGET_OS_IPHONE)
-                ForwardToSdk(e);
+                ForwardInput(e);
 #endif
                 return true;
               },
@@ -1562,14 +1674,22 @@ class Renderer {
       return false;
     }
 #endif
-    if (swapchain_->needsResize()) {
-      RetireAll();  // also drains the submit thread
+    const char* stale = swap_stale_reason_.exchange(nullptr);
+    if (stale && swap_stale_logs_ < 20) {
+      ++swap_stale_logs_;
+      REXLOG_INFO("[native] swap chain {} failed at guest frame {}: rebuilding it", stale, render_frame_.load());
+    }
+    if (stale || swapchain_->needsResize()) {
+      RetireAll();
+      framebuffers_.clear();
       if (!swapchain_->resize()) {
-        framebuffers_.clear();
 #ifdef __ANDROID__
         surface_lost_ = true;
         REXLOG_INFO("[native] swap chain lost (resize failed): waiting for a new window surface");
+#elif !defined(__APPLE__)
+        swap_stale_reason_ = "resize";
 #endif
+        return false;
       }
       CreateFramebuffers();
       REXLOG_INFO("[native] swap chain {}x{}", swapchain_->getWidth(), swapchain_->getHeight());
@@ -1972,6 +2092,8 @@ class Renderer {
     }
 #ifdef __ANDROID__
     if (!acquired) surface_lost_ = true;  // (VK_ERROR_SURFACE_LOST_KHR): SurfaceReady rebuilds it
+#elif !defined(__APPLE__)
+    if (!acquired) swap_stale_reason_ = "acquire";
 #endif
     if (!acquired) {
       list_->end();
@@ -2081,7 +2203,12 @@ class Renderer {
       queue_cmd_->executeCommandLists(&l, 1, &w, 1, &sg, 1, fence);
       std::lock_guard lock(present_mutex_);
       Pace(framegen);
-      swapchain_->present(image, &sg, 1);
+      const bool presented = swapchain_->present(image, &sg, 1);
+#if !defined(__APPLE__) && !defined(__ANDROID__)
+      if (!presented) swap_stale_reason_ = "present";
+#else
+      (void)presented;
+#endif
     });
     auto submit_end = std::chrono::steady_clock::now();
     auto present_end = submit_end;
@@ -2601,6 +2728,8 @@ class Renderer {
   std::atomic<bool> started_{false}, failed_{false};
   std::atomic<uint64_t> last_noted_{0}, render_frame_{0};
   std::atomic<int> render_state_{0};
+  std::atomic<const char*> swap_stale_reason_{nullptr};  // the failed call, until the renderer rebuilds
+  uint32_t swap_stale_logs_ = 0;
   std::mutex swap_mutex_, recorded_mutex_;
   std::condition_variable recorded_cv_;
   std::deque<uint64_t> guest_swaps_;

@@ -361,10 +361,19 @@ REXCVAR_DEFINE_BOOL(gtav_native_resolve_discard, true, "GTAV",
                     "Native renderer: resolve copies over a whole destination do not load its old contents");
 REXCVAR_DEFINE_BOOL(gtav_native_defer_clears, true, "GTAV",
                     "Native renderer: apply resolve clears in the target's next render pass instead of a pass of their own");
-// Off by default (PR #75): the in-pass resolves left the luminance chain behind the exposure with
-// wrong values on most frames (average luminance 0.03-0.11 pulsing in a 9-frame cycle, against a
-// steady 0.30 with copies): the picture was ~2.7x too bright and flashed ~3 times a second (macOS).
-REXCVAR_DEFINE_BOOL(gtav_native_fetch_resolves, false, "GTAV",
+// Off by default on Apple (PR #75): the in-pass resolves left the luminance chain behind the
+// exposure with wrong values on most frames (average luminance 0.03-0.11 pulsing in a 9-frame
+// cycle, against a steady 0.30 with copies): the picture was ~2.7x too bright and flashed ~3 times
+// a second (macOS). On by default on Android, as in 0.5.0: with the resolve copies instead, Adreno
+// drew whole 16x16 lighting tiles flat gray (the sky-tile test read the wrong depth: poles and
+// people in front of the sky, sand, #94); the exposure stays steady there with them on. Desktop
+// GPUs never take the in-pass path.
+#ifdef __ANDROID__
+#define GTAV_FETCH_RESOLVES_DEFAULT true
+#else
+#define GTAV_FETCH_RESOLVES_DEFAULT false
+#endif
+REXCVAR_DEFINE_BOOL(gtav_native_fetch_resolves, GTAV_FETCH_RESOLVES_DEFAULT, "GTAV",
                     "Native renderer: in-pass colour resolves when available (macOS; GTAV_NATIVE_FETCH_RESOLVE=0 at start: off)");
 REXCVAR_DEFINE_INT32(gtav_native_fetch_debug, 0, "GTAV",
                      "Diagnostic: in-pass resolves store 1 magenta, 2 source + red, 3 source with alpha 1, 4 a green clear");
@@ -5141,7 +5150,10 @@ struct Backend::Impl {
       desc.width = desc.height = desc.depth = 1;
       desc.mipLevels = 1;
       desc.arraySize = i == 2 ? 6 : 1;
-      desc.format = RenderFormat::R8_UNORM;
+      // RGBA8, not R8: the Retroid Pocket 5's Adreno 650 driver (09/27/23, Vulkan 1.1) fails to map
+      // an R8 image in gralloc ("No map for format: 0x38") right here, and the record thread crashed
+      // moments later (#123). The views read zero whatever the format.
+      desc.format = RenderFormat::R8G8B8A8_UNORM;
       desc.dimension = i == 1 ? RenderTextureDimension::TEXTURE_3D : RenderTextureDimension::TEXTURE_2D;
       if (i == 2) desc.flags = RenderTextureFlag::CUBE;
       RenderTextureViewDesc view;
@@ -9193,6 +9205,11 @@ struct Backend::Impl {
       case RenderFormat::R8G8B8A8_UNORM: g->mode = 1, g->bpp_log2 = 2; break;
       case RenderFormat::R32_FLOAT: g->mode = 2, g->bpp_log2 = 2; break;
       case RenderFormat::R16G16_FLOAT: g->mode = 3, g->bpp_log2 = 2; break;
+      // The ocean simulation resolves the height field's world offset (UpdateOffset.xy) to a 1x1
+      // 32_32_FLOAT target (0473C000) that the CPU reads to place the height field for buoyancy;
+      // without it swimmers and boats float ~1 m below the drawn water (#105, found by
+      // @link2hearth). Mode 5: mode 4 is the raw 128x128 copy in WriteGuestLayout.
+      case RenderFormat::R32G32_FLOAT: g->mode = 5, g->bpp_log2 = 3; break;
       default: return false;
     }
     const uint32_t* w = r.fetch_words;

@@ -27,6 +27,9 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
+#if !defined(__APPLE__) && !defined(__ANDROID__)
+#include <sys/file.h>
+#endif
 #include <sys/resource.h>
 #include <sys/statvfs.h>
 #include <sys/wait.h>
@@ -95,6 +98,7 @@ constexpr wchar_t kCodegenExe[] = L"rexglue";
 constexpr wchar_t kClang[] = L"clang++";
 constexpr wchar_t kObjExt[] = L".o";
 #endif
+constexpr wchar_t kBuiltMarker[] = L"data/game_built.txt";
 constexpr char kInstallVersion[] = "gtav-recomp install 1";
 constexpr char kTitleId[] = "545408A7";
 constexpr char kInstallPackageDir[] = "content/0000000000000000/545408A7/00000002/";
@@ -246,6 +250,11 @@ bool HashFile(const fs::path& p, std::string* hex, uint64_t* size) {
   *hex = h.Hex();
   if (size) *size = total;
   return true;
+}
+
+std::string BuiltForLine(const fs::path& root) {
+  std::string hash;
+  return HashFile(root / kGameExe, &hash, nullptr) ? "gtav_fast " + hash : std::string();
 }
 
 #if defined(__APPLE__) && !TARGET_OS_IPHONE
@@ -672,6 +681,52 @@ bool WriteIpa(const fs::path& payload, const fs::path& ipa) {
 // The install
 //-----------------------------------------------------------------------------
 
+#if !defined(__APPLE__) && !defined(__ANDROID__)
+// Both paths use data/build and replace the same game library. Keep the lock across the marker
+// write so a second launcher can't start compiling over the first launcher's output.
+class GameBuildLock {
+ public:
+  explicit GameBuildLock(const fs::path& path) {
+#ifdef _WIN32
+    handle_ = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+#else
+    fd_ = open(path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    if (fd_ >= 0 && flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+      close(fd_);
+      fd_ = -1;
+    }
+#endif
+  }
+
+  GameBuildLock(const GameBuildLock&) = delete;
+  GameBuildLock& operator=(const GameBuildLock&) = delete;
+
+  bool Locked() const {
+#ifdef _WIN32
+    return handle_ != INVALID_HANDLE_VALUE;
+#else
+    return fd_ >= 0;
+#endif
+  }
+
+  ~GameBuildLock() {
+    if (!Locked()) return;
+#ifdef _WIN32
+    CloseHandle(handle_);
+#else
+    close(fd_);
+#endif
+  }
+
+ private:
+#ifdef _WIN32
+  HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
+  int fd_ = -1;
+#endif
+};
+#endif
+
 class Installer {
  public:
   Installer(fs::path root, fs::path home, const InstallInputs& in, InstallUi& ui)
@@ -682,6 +737,10 @@ class Installer {
     std::error_code ec;
     fs::create_directories(data_ / L"logs", ec);
     log_.open(data_ / L"logs" / L"install.log", std::ios::app);
+#if !defined(__APPLE__) && !defined(__ANDROID__)
+    const GameBuildLock build_lock(data_ / L"game_build.lock");
+    if (!build_lock.Locked()) return SetError(L"Could not lock the game build. Check for another installer.");
+#endif
     Log(L"---- install started");
 
     if (!Preflight(root_, error)) return false;
@@ -693,8 +752,15 @@ class Installer {
     copy_total_ = expected_.TotalBytes();
     if (!CopyDisc2() || !CopyTitleUpdate() || !CopyInstallPartitions()) return Fail();
     if (!ReviewMismatches()) return false;
+#if !defined(__APPLE__) && !defined(__ANDROID__)
+    const std::string built_for = BuiltForLine(root_);
+    if (built_for.empty()) return SetError(L"Could not read the game runtime.");
+#endif
     if (!Codegen() || !CheckGenerated() || !Compile() || !Link()) return Fail();
 
+#if !defined(__APPLE__) && !defined(__ANDROID__)
+    if (!SaveBuiltMarker(built_for)) return false;
+#endif
     {
       std::ofstream marker(home_ / kInstalledMarker);
       marker << kInstallVersion << "\n";
@@ -714,6 +780,53 @@ class Installer {
     return true;
   }
 
+  // A new version of the package over an installed game (Windows, Linux): the game files stay, the
+  // game library is built again for this gtav_fast from the installed executable and patch.
+  bool RunRebuild(std::wstring* error) {
+    error_ = error;
+    std::error_code ec;
+    fs::create_directories(data_ / L"logs", ec);
+    log_.open(data_ / L"logs" / L"install.log", std::ios::app);
+#if !defined(__APPLE__) && !defined(__ANDROID__)
+    const GameBuildLock build_lock(data_ / L"game_build.lock");
+    if (!build_lock.Locked()) return SetError(L"Could not lock the game build. Check for another installer.");
+#endif
+    Log(L"---- rebuilding the game code for this version");
+    if (!Preflight(root_, error)) return false;
+    if (!expected_.Load(root_ / L"tools" / L"game_dll" / L"expected.txt", error)) return false;
+    ui_.Stage(L"Checking the installed game executable...");
+    for (const char* f : {"default.xex", "default.xexp"}) {
+      const Expected* exp = Find(std::string(f) == "default.xex" ? expected_.disc2 : expected_.tu, f);
+      std::string sha;
+      uint64_t size = 0;
+      if (!exp || !HashFile(data_ / L"game" / Widen(f), &sha, &size) || sha != exp->sha256)
+        return SetError(L"The installed " + Widen(f) + L" is missing or changed. Pick your discs and title "
+                        L"update and press Install.");
+    }
+    const std::string built_for = BuiltForLine(root_);
+    if (built_for.empty()) return SetError(L"Could not read the game runtime.");
+    ui_.Progress(kCopyEnd);
+    if (!Codegen() || !CheckGenerated() || !Compile() || !Link()) return Fail();
+    if (!SaveBuiltMarker(built_for)) return false;
+    fs::remove_all(data_ / L"build", ec);
+    ui_.Progress(1.0);
+    ui_.Stage(L"Done. Press Play.");
+    Log(L"---- game code rebuilt");
+    return true;
+  }
+
+ private:
+  bool SaveBuiltMarker(const std::string& built_for) {
+    OutFile marker;
+    std::wstring error;
+    if (!marker.Open(home_ / kBuiltMarker, &error)) return SetError(error);
+    const std::string line = built_for + '\n';
+    if (!marker.Write(reinterpret_cast<const uint8_t*>(line.data()), line.size()) || !marker.Commit())
+      return SetError(L"Could not save the game build marker.");
+    return true;
+  }
+
+ public:
   // Game files the player copied over from a PC install (Android: USB copy instead of the discs,
   // which needs about half the free space). Every file the install would make must be there with
   // its size; the executable and the patch are hashed, as the recompiled code needs exactly those.
@@ -1887,6 +2000,20 @@ bool IsInstalled(const fs::path& root) {
   return std::getline(f, line) && line == kInstallVersion;
 }
 
+bool IsGameCodeCurrent(const fs::path& root) {
+  std::error_code ec;
+  if (!fs::is_regular_file(root / kGameLib, ec)) return false;
+  std::ifstream marker(root / kBuiltMarker);
+  std::string line;
+  return std::getline(marker, line) && !line.empty() && line == BuiltForLine(root);
+}
+
+bool RunRebuild(const fs::path& root, InstallUi& ui, std::wstring* error) {
+  const InstallInputs inputs{};
+  Installer inst(root, root, inputs, ui);
+  return inst.RunRebuild(error);
+}
+
 #ifdef __APPLE__
 #if !TARGET_OS_IPHONE
 bool IsMacRuntimeCurrent(const fs::path& root, const fs::path& home) {
@@ -2099,6 +2226,13 @@ bool LaunchGame(const fs::path& root, std::wstring* error, const std::vector<std
                L"--mnk_mode=true", L"--mnk_mouse=true",
 #ifdef _WIN32
                L"--input_backend=xinput",
+#endif
+#if !defined(_WIN32) && !defined(__APPLE__)
+               // The runtime's own window is hidden while the native renderer shows the game; its
+               // presenter painted it anyway from the event thread, and on Wayland (Steam Deck
+               // desktop mode) a present to the hidden window could block that thread for good:
+               // "not responding", no keyboard or controller input (#84, #118). As on Android.
+               L"--window_presenter=false",
 #endif
 #ifdef __APPLE__
                // The runtime's own window would open in a fullscreen Space of its own; the native

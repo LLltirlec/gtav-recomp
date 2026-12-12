@@ -349,6 +349,10 @@ void CarryClocks(uint8_t* base, const ClockSnapshot& before) {
 
 void ApplyDrawDistances(PPCContext& ctx, uint8_t* base);  // pc_controls.cpp
 
+namespace gtav {
+void RadarZoomFrame(uint8_t* base);
+}
+
 REX_EXTERN(__imp__sub_827B5878);
 REX_HOOK_RAW(sub_827B5878) {
   gtav::script::NoteFrame();
@@ -370,6 +374,7 @@ REX_HOOK_RAW(sub_827B5878) {
     ~WorkMark() { g_work_start = std::chrono::steady_clock::now(); }
   } work_mark;
   ApplyPowerThrottling();
+  gtav::RadarZoomFrame(base);
   int32_t limit = REXCVAR_GET(gtav_fps_limit);
   if (REXCVAR_GET(gtav_vehicle_30fps)) {
     // The player's context comes from the game (pc_controls.cpp, also without keyboard/mouse).
