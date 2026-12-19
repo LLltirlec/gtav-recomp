@@ -1,0 +1,125 @@
+"""Generate AMD FSR Frame Interpolation and Optical Flow for Metal from FidelityFX SDK v2.4.0."""
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+root, dxc, translator = sys.argv[1:]
+sdk = Path(root) / 'Kits/FidelityFX'
+dest = Path(__file__).resolve().parents[2] / 'gtav/src/native/shaders/fsr2/framegen.inc'
+
+
+def replace(file, before, after):
+    src = file.read_text()
+    if before not in src:
+        raise ValueError(f'Unexpected SDK source in {file}: {before}')
+    file.write_text(src.replace(before, after))
+
+
+def prepare_fi(gpu, shaders):
+    prefix = 'ffx_frameinterpolation'
+    header = gpu / (prefix + '_callbacks_hlsl.h')
+    # M1 uses buffer atomics. Guard both coordinates before linearizing the
+    # scatter destinations. The optical flow field has its own block grid.
+    src = header.read_text()
+    field = r'rw?_(?:reconstructed_depth_(?:previous|interpolated)_frame|(?:game|optical_flow)_motion_vector_field_[xy])'
+    src, count = re.subn(r'Texture2D<FfxUInt32>(\s+' + field + r'\b)', r'StructuredBuffer<FfxUInt32>\1', src)
+    assert count == 12
+
+    def index(match):
+        name, pos = match.groups()
+        size = 'GetOpticalFlowSize2()' if 'optical_flow' in name else 'RenderSize()'
+        return (f'{name}[clamp(int({pos}.y), 0, {size}.y - 1) * {size}.x'
+                f' + clamp(int({pos}.x), 0, {size}.x - 1)]')
+
+    src = re.sub(r'(' + field + r')\[(\w+)\]', index, src)
+    # No lens distortion map in the guest. The renderer already skips cuts.
+    src = src.replace('return r_input_distortion_field.SampleLevel(s_LinearClamp, fUv, 0);', 'return float2(0,0);')
+    src = src.replace('return (r_optical_flow_scd[FfxInt32x2(SCD_OUTPUT_HISTORY_BITS_SLOT, 0)] & 0xfu) != 0;', 'return false;')
+    header.write_text(src)
+    # Keep weights in the fourth channel of the intermediate RGBA16F surface.
+    for shader in shaders.glob('ffx_frameinterpolation*pass.hlsl'):
+        src = re.sub(r'^#define FFX_FRAMEINTERPOLATION_BIND_(?:SRV|UAV)_INPAINTING_MASK\s+\d+',
+                     '', shader.read_text(), flags=re.M)
+        shader.write_text(src)
+    fill = gpu / (prefix + '_inpainting.h')
+    replace(fill, 'RWLoadFrameinterpolationOutput(iPxPos)', 'LoadFrameInterpolationOutput(iPxPos)')
+    replace(fill, 'if (bWriteColor)', 'if (true)')
+    replace(fill, 'return fColor.rgb / fColor.w;', 'return fColor.rgb / max(fColor.w, 1e-6f);')
+    shader = shaders / (prefix + '_inpainting_pass.hlsl')
+    shader.write_text('#define FFX_FRAMEINTERPOLATION_BIND_SRV_OUTPUT 4\n' + shader.read_text())
+    # Zero velocity is common in static scenes. Avoid propagating a NaN.
+    replace(gpu / (prefix + '_optical_flow_vector_field.h'), 'fOpticalFlowVector3x3Avg /= sw;',
+            'fOpticalFlowVector3x3Avg /= max(sw, FFX_FRAMEINTERPOLATION_EPSILON);')
+    # Use AMD's reduction at every mip. Separate dispatches replace SPD's
+    # global counter and cross-group synchronization on Metal.
+    for suffix in ('compute_game_vector_field_inpainting_pyramid', 'compute_inpainting_pyramid'):
+        shader = shaders / f'{prefix}_{suffix}_pass.hlsl'
+        src = shader.read_text().split('#ifndef FFX_FRAMEINTERPOLATION_THREAD_GROUP_WIDTH')[0]
+        shader.write_text(src + """
+Texture2D<float4> previousLevel : register(t9);
+RWTexture2D<float4> nextLevel : register(u14);
+cbuffer Reduction : register(b2) { uint mip; };
+float4 source(int2 p) {
+    if (mip == 0) return SpdLoadSourceImage(p, 0);
+    return previousLevel[p];
+}
+[numthreads(8,8,1)]
+void CS(uint2 p : SV_DispatchThreadID) {
+    int2 a = 2 * p;
+    nextLevel[p] = SpdReduce4(source(a), source(a + int2(1,0)), source(a + int2(0,1)), source(a + 1));
+}
+""")
+
+
+def prepare_flow(gpu):
+    header = gpu / 'ffx_opticalflow_callbacks_hlsl.h'
+    # Portable SAD path in the SDK. Feed both frames from a two-channel
+    # half-resolution luma pyramid. The game signals scene cuts explicitly.
+    replace(header, '#define FFX_OPTICALFLOW_USE_MSAD4_INSTRUCTION 1', '#define FFX_OPTICALFLOW_USE_MSAD4_INSTRUCTION 0')
+    replace(header, 'return (LoadRwSCDOutput(SCD_OUTPUT_HISTORY_BITS_SLOT) & 0xfu) != 0;', 'return false;')
+    src = header.read_text()
+    src = re.sub(r'Texture2D<FfxUInt32>(\s+r_optical_flow_input\s)', r'Texture2D<float2>\1', src)
+    src = src.replace('r_optical_flow_input[iPxPos]', 'uint(255.0 * r_optical_flow_input[iPxPos].x + 0.5)')
+    src = src.replace('r_optical_flow_previous_input[iPxPos]', 'uint(255.0 * r_optical_flow_input[iPxPos].y + 0.5)')
+    # Read the prediction separately to avoid racing the store to the same block.
+    src = src.replace('return rw_optical_flow[iPxPos];', 'return prediction[iPxPos];')
+    header.write_text('Texture2D<int2> prediction : register(t6);\n' + src)
+    compute = gpu / 'ffx_opticalflow_compute_optical_flow_v5.h'
+    replace(compute, 'StoreOpticalFlow(ofGroupOffset + blockId, newVector);',
+            'if (iLocalIndex == 0) StoreOpticalFlow(ofGroupOffset + blockId, newVector); FFX_GROUP_MEMORY_BARRIER;')
+
+
+def translate(name, shader):
+    spv = shader.with_suffix('.spv')
+    flags = ['-DFFX_GPU=1', '-DFFX_HLSL=1', '-DFFX_HALF=0', '-DFFX_FRAMEINTERPOLATION_OPTION_INVERTED_DEPTH=1',
+             '-DFFX_FRAMEINTERPOLATION_OPTION_LOW_RES_MOTION_VECTORS=1']
+    subprocess.run([dxc, '-spirv', '-fspv-target-env=vulkan1.1', '-T', 'cs_6_2', '-E', 'CS', '-HV', '2018',
+                    '-fvk-u-shift', '12', '0', '-fvk-b-shift', '20', '0', '-I', gpu, *flags, shader, '-Fo', spv],
+                   check=True)
+    msl = subprocess.check_output([translator, spv], text=True)
+    msl = msl.replace('texture2d<float> r_input_depth ', 'depth2d<float> r_input_depth ')
+    msl = re.sub(r'= (r_input_depth.read\(.*?\));', r'= float4(\1);', msl)
+    msl = '\n'.join(line.rstrip() for line in msl.splitlines())
+    return f'static constexpr char {name}[] = R"FSR(\n{msl}\n)FSR";\n'
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    for folder in ('api/internal/gpu', 'framegeneration/fsr3/include/gpu', 'framegeneration/fsr3/internal/shaders'):
+        shutil.copytree(sdk / folder, Path(tmp) / folder)
+    base = Path(tmp) / 'framegeneration/fsr3'
+    gpu = base / 'include/gpu'
+    shaders = base / 'internal/shaders'
+    prepare_fi(gpu / 'frameinterpolation', shaders)
+    prepare_flow(gpu / 'opticalflow')
+    result = '// Generated by tools/metal/fsr_framegen.py from AMD FidelityFX SDK v2.4.0. See LICENSE.txt.\n'
+    for name in ('reconstruct_and_dilate', 'reconstruct_previous_depth', 'game_motion_vector_field',
+                 'compute_game_vector_field_inpainting_pyramid', 'optical_flow_vector_field',
+                 'disocclusion_mask', 'interpolate', 'compute_inpainting_pyramid', 'inpainting'):
+        suffix = '' if name == 'interpolate' else '_' + name
+        result += translate(name, shaders / f'ffx_frameinterpolation{suffix}_pass.hlsl')
+    for name in ('compute_optical_flow_advanced', 'filter_optical_flow', 'scale_optical_flow_advanced'):
+        result += translate(name, shaders / f'ffx_opticalflow_{name}_pass_v5.hlsl')
+    dest.write_text(result)

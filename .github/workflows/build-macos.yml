@@ -45,6 +45,7 @@ jobs:
 
           mkdir -p thirdparty
           checkout_dependency rexglue/rexglue-sdk f5337cd rexglue-sdk
+          checkout_dependency UzenUPoZiTiV4ik/fsr4-native-macos 9fc0f16bdc2c611ca0256b3a3b8a9bf34396a772 thirdparty/fsr4mac
           checkout_dependency renderbag/plume 7b112a685a30fab8534a4d249995514cd9143dab thirdparty/plume
           checkout_dependency hedge-dev/XenosRecomp 990d03b thirdparty/XenosRecomp
 

@@ -1722,7 +1722,7 @@ class Renderer {
     if (menu_data) backend_.DrawMenu(list, menu_data, target_format);
   }
 
-  // MetalFX frame generation (--gtav_native_metalfx_framegen): before the game's frame, the frame
+  // AMD FSR or MetalFX frame generation: before the game's frame, the frame
   // between it and the previous one goes to the window, in a command list and present of its own.
   bool PresentGenerated(uint32_t slot, plume::RenderTexture* front, ImDrawData* menu_data) {
     auto now = std::chrono::steady_clock::now();
@@ -2319,7 +2319,7 @@ class Renderer {
     info += fmt::format("{} output: {}, aspect {:.4f}\n", g_metal ? "Metal" : "Vulkan", hdr_ ? "extended linear sRGB" : "SDR", WidescreenAspect());
     info += capture_report_;
     info += "settings:";
-    for (const char* name : {"gtav_native_api", "gtav_native_metalfx_aa", "gtav_native_metalfx_framegen",
+    for (const char* name : {"gtav_native_api", "gtav_native_metalfx_aa", "gtav_native_metalfx_framegen", "gtav_native_fsr_framegen",
                              "gtav_native_fsr_sharpness", "gtav_native_render_scale", "gtav_native_tv_look", "gtav_widescreen", "gtav_native_hdr",
                              "gtav_native_hdr_peak", "gtav_native_upscaler", "gtav_fps_limit",
                              "gtav_native_ambient_bars", "gtav_native_texture_budget_mb", "gtav_native_fence_copy_budget_mb",

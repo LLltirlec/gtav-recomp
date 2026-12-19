@@ -343,10 +343,34 @@ if(APPLE)
     target_link_libraries(gtav PRIVATE spirv-cross-msl spirv-cross-glsl spirv-cross-core)
     # MetalFX (metalfx.mm), Objective-C++ against the SDK's own headers.
     enable_language(OBJCXX)
-    target_sources(gtav PRIVATE src/native/metalfx.mm src/native/fsr2.mm src/native/display_hdr.mm)
-    set_source_files_properties(src/native/metalfx.mm src/native/fsr2.mm src/native/display_hdr.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_sources(gtav PRIVATE src/native/metalfx.mm src/native/fsr2.mm src/native/fsr_framegen.mm src/native/fsr4.mm src/native/display_hdr.mm)
+    set_source_files_properties(src/native/metalfx.mm src/native/fsr2.mm src/native/fsr_framegen.mm src/native/fsr4.mm src/native/display_hdr.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_link_libraries(gtav PRIVATE "-framework Metal" "-framework MetalFX" "-framework Foundation"
                           "-framework QuartzCore")
+    # Optional header-only FSR4Mac runtime. No manager, hook or third-party dylib.
+    set(GTAV_FSR4_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/fsr4mac" CACHE PATH "FSR4Mac source tree")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND EXISTS "${GTAV_FSR4_DIR}/src/fsr41x/fsr411_runtime.h")
+        execute_process(COMMAND xcrun --sdk macosx --show-sdk-version
+                        OUTPUT_VARIABLE GTAV_MAC_SDK OUTPUT_STRIP_TRAILING_WHITESPACE)
+        if(GTAV_MAC_SDK VERSION_GREATER_EQUAL 26)
+            set(fsr4_src "${GTAV_FSR4_DIR}/src")
+            set(fsr4_inc "${CMAKE_CURRENT_BINARY_DIR}/fsr4-headers")
+            file(MAKE_DIRECTORY "${fsr4_inc}")
+            configure_file("${fsr4_src}/fsr41x/fsr411_runtime.h" "${fsr4_inc}/fsr411_runtime.h" COPYONLY)
+            # The two unused floating-point CLI parsers require libc++ from macOS 26.
+            # Exclude them so the host can retain its existing deployment target.
+            set(grid_header "${fsr4_src}/fsr41x/fsr41x_reduced_grid.h")
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${grid_header}")
+            file(READ "${grid_header}" grid)
+            string(REPLACE "inline bool parse_grid_div(" "#if 0\ninline bool parse_grid_div(" grid "${grid}")
+            string(REPLACE "inline bool parse_frame_skip(" "#endif\ninline bool parse_frame_skip(" grid "${grid}")
+            file(CONFIGURE OUTPUT "${fsr4_inc}/fsr41x_reduced_grid.h" CONTENT "@grid@" @ONLY)
+            set_property(SOURCE src/native/fsr4.mm APPEND PROPERTY COMPILE_OPTIONS
+                "-isystem${fsr4_inc}" "-isystem${fsr4_src}/fsr41x" "-isystem${fsr4_src}/common")
+            set_property(SOURCE src/native/fsr4.mm APPEND PROPERTY COMPILE_DEFINITIONS GTAV_HAVE_FSR4=1)
+            target_link_libraries(gtav PRIVATE z)
+        endif()
+    endif()
     # gtav_msl / gtav_msl_ios (macOS builds): the same translation on the command line, for the
     # precompiled metallibs (tools/metal/make_metallibs.sh).
     if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")

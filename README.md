@@ -144,27 +144,78 @@ RCAS sharpens the result. Set **FSR sharpness** to 0 to disable sharpening.
 When the source exceeds the visible resolution on either axis the renderer uses its
 normal blit. The filter alone does not lower the game's rendering resolution.
 
-For **AMD FSR 2.2.1**, select **Renderer → Metal**, restart and choose it under
-**F1 → Scene upscaling**. Select Quality, Balanced, Performance or Ultra Performance
-(`gtav_native_metalfx_aa` values 16–19). The scene is reconstructed to the render
-resolution before post-processing and HUD drawing. The renderer rounds internal
-scales to sixteenths to keep the guest's tile boundaries aligned. Display scaling
-is a separate step. The FSR 1 sharpness slider only affects that step.
-The FSR 2 accumulation shader adapts the Lanczos footprint and temporal weight
-on stable diagonal edges using the existing neighborhood samples. The separate
-**CMAA2 anti-aliasing** pass is optional and off by default for FSR 2
-(`gtav_native_fsr2_cmaa2`). MetalFX Spatial keeps its own CMAA2 setting.
+### AMD FSR 2 and FSR 3 on Metal
 
-This experimental Metal port uses [AMD's 2.2.1 shaders](https://github.com/GPUOpen-Effects/FidelityFX-FSR2/tree/1680d1edd5c034f88ebbbb793d8b88f8842cf804)
-with reversed depth, low-resolution motion, fixed exposure and a dedicated
-shading-change luminance pass. A motion-compensated depth and luminance comparison generates a reactive mask
-for changing silhouettes. Translucency and skeletal animation can still leave trails. The generated Metal
-sources and license live in `gtav/src/native/shaders/fsr2`. To regenerate them,
-link `tools/metal/fsr2_msl.cpp` against SPIRV-Cross (msl, glsl, core) and run
-`python3 tools/metal/fsr2.py <FSR2-checkout> <dxc> <fsr2_msl>`.
+Select **Renderer → Metal**, restart and choose **F1 → Scene upscaling**.
+The following values of `gtav_native_metalfx_aa` select the upscaler and quality.
+
+| Mode | Quality | Balanced | Performance | Ultra Performance |
+| --- | --- | --- | --- | --- |
+| AMD FSR 2.3.4 | 16 | 17 | 18 | 19 |
+| AMD FSR 3.1.6 | 28 | 29 | 30 | 31 |
+
+Both modes reconstruct the scene before post-processing and HUD drawing.
+The renderer rounds internal scales to sixteenths to keep the guest's tile
+boundaries aligned. Display scaling is a separate step. The FSR 1 sharpness
+slider only affects that step. Optional frame generation uses Apple MetalFX
+with either upscaler. AMD frame interpolation is not included.
+
+This experimental Metal port uses the [FidelityFX SDK v2.4.0 shaders](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0/Kits/FidelityFX/upscalers/fsr3)
+with reversed depth, low-resolution motion and fixed exposure. Both use a
+motion-compensated depth and luminance comparison to mark changing silhouettes.
+Translucency and skeletal animation can still leave trails.
+
+FSR 2 adapts the Lanczos footprint and temporal weight on stable diagonals.
+Its optional **CMAA2 anti-aliasing** pass defaults to off (`gtav_native_fsr2_cmaa2`).
+FSR 3 uses its own shading change, reactivity and luma instability passes.
+The Metal port combines the first far-depth and shading change reductions
+and generates the remaining two shading change mips with a Metal blit.
+
+The generated sources and license live in `gtav/src/native/shaders/fsr2`.
+To regenerate both sets, link `tools/metal/fsr2_msl.cpp` against SPIRV-Cross
+(msl, glsl, core) and run
+`python3 tools/metal/fsr2.py <FidelityFX-SDK-v2.4.0> <dxc> <fsr2_msl>`.
+
+### FSR 4 on Apple Silicon
+
+On macOS 26+ with the Metal renderer, **F1 → Scene upscaling** offers
+**FSR 4.1.2 Lite** and **FSR 4.1.1 Full** through the third-party
+[FSR4Mac runtime](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos).
+Start with Lite Quality on M1. Full uses a larger network. First use may
+pause for Metal compilation. Both modes support MetalFX frame generation.
+
+| Mode | Quality | Balanced | Performance | Ultra Performance |
+| --- | --- | --- | --- | --- |
+| Lite | 20 | 21 | 22 | 23 |
+| Full | 24 | 25 | 26 | 27 |
+
+These are values of `gtav_native_metalfx_aa`. The renderer passes HDR color,
+reversed depth, motion and jitter directly to the network. Lite uses the
+pixelization fix. No hook or injection is required. The log shows `[fsr4]`,
+the selected backend and neural run counts. Missing resources or a failed
+encode fall back to FSR 2. Ultra Performance falls back to Quality after
+a GPU reset was observed with the 3× FSR 2 fallback. The menu shows the reason.
+
+**Models.** The source and release packages exclude the models. The renderer
+checks `fsr4/` beside `gtav_fast`, then the assets in `/Applications/FSR4Mac.app`.
+Use the [v5.0 release](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/tag/crossover-v5.0).
+Alternatively, extract the model data and shaders without installing the app
+and restart the game. The script verifies the archive SHA-256 before extraction.
+
+```sh
+python3 tools/metal/fsr4_assets.py /path/to/FSR4-Mac-v5.0.zip /directory/containing/gtav_fast
+```
+
+**Source builds.** Use macOS SDK 26 or newer. Before configuring CMake,
+checkout FSR4Mac revision `9fc0f16bdc2c611ca0256b3a3b8a9bf34396a772` under
+`thirdparty/fsr4mac` or pass its location via `-DGTAV_FSR4_DIR=/path/to/fsr4mac`.
+The macOS CI job checks out this revision. Builds without these headers or
+a suitable SDK retain the FSR 2 fallback.
+
+### MetalFX and Metal dependencies
 
 For MetalFX, select **Renderer → Metal** and restart. Choose **Scene upscaling →
-MetalFX Temporal** or **MetalFX Spatial** and a quality level. Temporal and FSR 2 support
+MetalFX Temporal** or **MetalFX Spatial** and a quality level. Temporal and FSR 2, 3 and 4 support
 **Frame generation** on compatible devices running macOS 26 or newer (build with SDK 26+).
 Enabling interpolation from a spatial mode switches to MetalFX Temporal. Interpolation
 can add latency and skips frames during camera cuts. Display scaling remains independent.

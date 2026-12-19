@@ -1,4 +1,4 @@
-// AMD FidelityFX FSR 2.2.1 on Metal. The game's own tone mapping follows this pass.
+// AMD FidelityFX FSR 2.3.4 and 3.1.6 on Metal. The game's own tone mapping follows this pass.
 #include "metalfx.h"
 #import <Metal/Metal.h>
 #include <rex/logging.h>
@@ -7,6 +7,9 @@
 namespace gtav::native::metalfx {
 namespace {
 #include "shaders/fsr2/passes.inc"
+namespace fsr3passes {
+#include "shaders/fsr2/fsr3.inc"
+}
 
 // Only the shading-change mip is consumed with fixed exposure. Average log
 // luminance directly over each 32x32 footprint instead of building unused mips.
@@ -82,32 +85,48 @@ struct Constants {
   float exposure, previous, tan_half, phases, delta, dynamic, meters, pad;
 };
 static_assert(sizeof(Constants) == 128);
+// Match cbFSR3Upscaler in the SDK, including the final register padding.
+struct Constants3 {
+  int render[2], previousRender[2], upscale[2], previousUpscale[2], maximum[2], maxUpscale[2];
+  float projection[4], jitter[2], previousJitter[2], motion[2], scale[2], cancellation[2];
+  float tanHalf, phases, delta, deltaExposure, meters, frame;
+  float velocity, reactivity, shadingChange, addedPerFrame, minDisocclusion, padding[3];
+};
+static_assert(sizeof(Constants3) == 160);
 using Texture = id<MTLTexture>;
 struct State {
   id<MTLDevice> device;
-  id<MTLComputePipelineState> pipelines[6];
+  id<MTLComputePipelineState> pipelines[7];
+  bool fsr3 = false;
   id<MTLSamplerState> linear;
   Texture vectors[2], history[2], locks[2], luma[2];
+  Texture currentLuma[2], accumulation[2], shading, pyramid, farMip, farDepth;
   Texture surfaces[2], reactive;
   float lastX = 0, lastY = 0;
   Texture depth, lockInput, masks, prepared, newLocks, light, zero;
   id<MTLBuffer> nearest;
   int width = 0, height = 0, outWidth = 0, outHeight = 0, frame = 0;
 
-  bool compile(id<MTLDevice> gpu) {
-    const char* sources[] = {luminance, reconstruct_previous_depth, depth_clip, lock, accumulate, visibility};
-    for (int i = 0; i < 6; ++i) {
+  bool compile(id<MTLDevice> gpu, bool useFsr3) {
+    fsr3 = useFsr3;
+    const char* v2[] = {visibility, reconstruct_previous_depth, depth_clip, lock, accumulate, luminance};
+    const char* v3[] = {visibility, fsr3passes::prepare_inputs, fsr3passes::shading_change_pyramid,
+                        fsr3passes::shading_change, fsr3passes::prepare_reactivity,
+                        fsr3passes::luma_instability, fsr3passes::accumulate};
+    auto sources = fsr3 ? v3 : v2;
+    for (int i = 0; i < (fsr3 ? 7 : 6); ++i) {
       NSError* error = nil;
       auto library = [gpu newLibraryWithSource:[NSString stringWithUTF8String:sources[i]] options:nil error:&error];
       auto function = [library newFunctionWithName:@"CS"];
       if (function) pipelines[i] = [gpu newComputePipelineStateWithFunction:function error:&error];
       if (!function || !pipelines[i]) {
-        REXLOG_WARN("[fsr2] Metal pass {} failed: {}", i, error.localizedDescription.UTF8String ?: "missing CS");
+        REXLOG_WARN("[fsr{}] Metal pass {} failed: {}", fsr3 ? 3 : 2, i, error.localizedDescription.UTF8String ?: "missing CS");
         return false;
       }
     }
     auto sampler = [MTLSamplerDescriptor new];
     sampler.minFilter = sampler.magFilter = MTLSamplerMinMagFilterLinear;
+    if (fsr3) sampler.mipFilter = MTLSamplerMipFilterNearest;
     linear = [gpu newSamplerStateWithDescriptor:sampler];
     if (!linear) return false;
     device = gpu;
@@ -116,39 +135,59 @@ struct State {
 
   bool resize(int w, int h, int ow, int oh) {
     width = 0;
-    auto make = [&](MTLPixelFormat format, int x, int y) {
+    auto make = [&](MTLPixelFormat format, int x, int y, int levels = 1) {
       auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:x height:y mipmapped:NO];
+      desc.mipmapLevelCount = levels;
       desc.storageMode = MTLStorageModePrivate;
       desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
       return [device newTextureWithDescriptor:desc];
     };
     for (int i = 0; i < 2; ++i) {
       surfaces[i] = make(MTLPixelFormatRG16Float, w, h);
-      vectors[i] = make(MTLPixelFormatRG16Float, w, h);
       history[i] = make(MTLPixelFormatRGBA16Float, ow, oh);
-      locks[i] = make(MTLPixelFormatRG16Float, ow, oh);
-      luma[i] = make(MTLPixelFormatRGBA8Unorm, ow, oh);
-      if (!surfaces[i] || !vectors[i] || !history[i] || !locks[i] || !luma[i]) return false;
+      if (!surfaces[i] || !history[i]) return false;
+      if (fsr3) {
+        currentLuma[i] = make(MTLPixelFormatR16Float, w, h);
+        accumulation[i] = make(MTLPixelFormatR8Unorm, w, h);
+        luma[i] = make(MTLPixelFormatRGBA16Float, w, h);
+        if (!currentLuma[i] || !accumulation[i] || !luma[i]) return false;
+      } else {
+        locks[i] = make(MTLPixelFormatRG16Float, ow, oh);
+        luma[i] = make(MTLPixelFormatRGBA8Unorm, ow, oh);
+        if (!locks[i] || !luma[i]) return false;
+      }
     }
+    vectors[0] = make(MTLPixelFormatRG16Float, w, h);
     reactive = make(MTLPixelFormatR8Unorm, w, h);
     depth = make(MTLPixelFormatR32Float, w, h);
-    lockInput = make(MTLPixelFormatR16Float, w, h);
-    masks = make(MTLPixelFormatRG8Unorm, w, h);
-    prepared = make(MTLPixelFormatRGBA16Float, w, h);
+    if (fsr3) {
+      shading = make(MTLPixelFormatR8Unorm, w/2, h/2);
+      pyramid = make(MTLPixelFormatRG16Float, w/2, h/2, 3);
+      farMip = make(MTLPixelFormatR16Float, w/2, h/2);
+      farDepth = make(MTLPixelFormatR16Float, w, h);
+      masks = make(MTLPixelFormatRGBA8Unorm, w, h);
+      if (!shading || !pyramid || !farMip || !farDepth) return false;
+    } else {
+      vectors[1] = make(MTLPixelFormatRG16Float, w, h);
+      lockInput = make(MTLPixelFormatR16Float, w, h);
+      masks = make(MTLPixelFormatRG8Unorm, w, h);
+      prepared = make(MTLPixelFormatRGBA16Float, w, h);
+      light = make(MTLPixelFormatR16Float, w / 32, h / 32);
+      if (!vectors[1] || !lockInput || !prepared || !light) return false;
+    }
     newLocks = make(MTLPixelFormatR32Float, ow, oh);
-    light = make(MTLPixelFormatR16Float, w / 32, h / 32);
-    zero = make(MTLPixelFormatR8Unorm, w, h);
+    zero = make(MTLPixelFormatR8Unorm, 1, 1);
     nearest = [device newBufferWithLength:size_t(w)*h*4 options:MTLResourceStorageModePrivate];
 
-    if (!reactive || !depth || !lockInput || !masks || !prepared || !newLocks || !light || !zero || !nearest) return false;
+    if (!reactive || !depth || !vectors[0] || !masks || !newLocks || !zero || !nearest) return false;
     width = w; height = h; outWidth = ow; outHeight = oh;
     return true;
   }
 };
 }  // namespace
 
-bool Fsr2Scale(plume::RenderCommandList* list, const TemporalInputs& in, float nearPlane, float farPlane,
-               float fov, int phases) {
+bool FsrScale(plume::RenderCommandList* list, const TemporalInputs& in, bool fsr3,
+              float nearPlane, float farPlane, float fov, int phases) {
   // One scene, serialized on the renderer's command queue.
   static State s{};
   Texture color = (__bridge Texture)in.color->getNativeHandle();
@@ -158,21 +197,24 @@ bool Fsr2Scale(plume::RenderCommandList* list, const TemporalInputs& in, float n
   int w = in.color_width, h = in.color_height, ow = int(out.width), oh = int(out.height);
   if (!color || !depth || !motion || w < 32 || h < 32 || ow < w || oh < h) return false;
   bool reset = in.reset;
-  if (s.device != color.device) {
+  if (s.device != color.device || s.fsr3 != fsr3) {
     s = State{};
-    if (!s.compile(color.device)) return false;
+    if (!s.compile(color.device, fsr3)) return false;
   }
   if (s.width != w || s.height != h || s.outWidth != ow || s.outHeight != oh) {
     if (!s.resize(w, h, ow, oh)) return false;
-    REXLOG_INFO("[fsr2] AMD FSR 2.2.1 Metal {}x{} -> {}x{}, {} jitter phases", w,h,ow,oh,phases);
+    REXLOG_INFO("[fsr{}] AMD FSR {} Metal {}x{} -> {}x{}, {} jitter phases",
+                fsr3 ? 3 : 2, fsr3 ? "3.1.6" : "2.3.4", w, h, ow, oh, phases);
     reset = true;
   }
   id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)list->beginExternalEncoding();
   if (!cb) return false;
   if (reset) {
-    // A command buffer retains the clear source until the GPU has finished.
+    // Plume uses commandBufferWithUnretainedReferences. The blit source
+    // must outlive the encoding scope, including on the very first frame.
     id<MTLBuffer> zeros = [s.device newBufferWithLength:size_t(ow*8+255)*oh options:MTLResourceStorageModePrivate];
     if (!zeros) return false;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer>) { (void)zeros; }];
     s.frame = 0;
     auto blit = [cb blitCommandEncoder];
     [blit fillBuffer:s.nearest range:NSMakeRange(0,s.nearest.length) value:0];
@@ -184,7 +226,18 @@ bool Fsr2Scale(plume::RenderCommandList* list, const TemporalInputs& in, float n
           destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
     };
     clear(s.zero,1); clear(s.newLocks,4); clear(s.history[1],8);
-    clear(s.locks[1],4); clear(s.luma[1],4); clear(s.vectors[1],4);
+    if (fsr3) {
+      clear(s.accumulation[1],1); clear(s.currentLuma[1],2); clear(s.luma[1],8);
+    } else {
+      clear(s.locks[1],4); clear(s.luma[1],4); clear(s.vectors[1],4);
+    }
+    s.lastX = in.jitter_x;
+    s.lastY = in.jitter_y;
+    [blit endEncoding];
+  } else if (fsr3) {
+    // FSR 2 clears reconstructed depth in its lock pass. FSR 3 needs a separate clear.
+    auto blit = [cb blitCommandEncoder];
+    [blit fillBuffer:s.nearest range:NSMakeRange(0,s.nearest.length) value:0];
     [blit endEncoding];
   }
   int cur = s.frame & 1, prev = cur ^ 1;
@@ -193,18 +246,84 @@ bool Fsr2Scale(plume::RenderCommandList* list, const TemporalInputs& in, float n
   Constants c{{w,h},{w,h},{ow,oh},{int(color.width),int(color.height)},{w/32,h/32},4,s.frame,
               {-q,q*farPlane,tx,ty},{in.jitter_x,in.jitter_y},{1.f/w,1.f/h},{float(w)/ow,float(h)/oh},
               {},1,1,tx,float(phases),1.f/30,0,1,0};
+  Constants3 c3{{w,h},{w,h},{ow,oh},{ow,oh},{w,h},{ow,oh},
+                {-q,q*farPlane,tx,ty},{in.jitter_x,in.jitter_y},{s.lastX,s.lastY},
+                {1.f/w,1.f/h},{float(w)/ow,float(h)/oh},{},tx,float(phases),
+                1.f/30,1,1,float(s.frame),1,1,1,1.f/3,-1.f/3,{}};
   auto begin = [&](int pass) {
     auto enc = [cb computeCommandEncoder];
     [enc setComputePipelineState:s.pipelines[pass]];
-    [enc setBytes:&c length:sizeof(c) atIndex:1];
+    if (fsr3) [enc setBytes:&c3 length:sizeof(c3) atIndex:1];
+    else [enc setBytes:&c length:sizeof(c) atIndex:1];
     [enc setSamplerState:s.linear atIndex:1];
     return enc;
   };
-  auto dispatch = [](id<MTLComputeCommandEncoder> enc, int x, int y) {
+  auto dispatch = [](id<MTLComputeCommandEncoder> enc, int x, int y, int levels = 1) {
     [enc dispatchThreads:MTLSizeMake(x,y,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
     [enc endEncoding];
   };
   auto enc = begin(0);
+  const float shift[] = {s.lastX - in.jitter_x, s.lastY - in.jitter_y, reset ? 1.f : 0.f, 0};
+  [enc setBytes:shift length:sizeof(shift) atIndex:0];
+  [enc setTexture:depth atIndex:0]; [enc setTexture:motion atIndex:1];
+  [enc setTexture:s.surfaces[prev] atIndex:2]; [enc setTexture:s.surfaces[cur] atIndex:3];
+  [enc setTexture:s.reactive atIndex:4]; [enc setTexture:color atIndex:5];
+  dispatch(enc,w,h);
+  s.lastX = in.jitter_x;
+  s.lastY = in.jitter_y;
+
+  if (fsr3) {
+    enc = begin(1);  // Prepare inputs and reconstruct previous depth.
+    [enc setBuffer:s.nearest offset:0 atIndex:14];
+    [enc setTexture:motion atIndex:0]; [enc setTexture:depth atIndex:1];
+    [enc setTexture:color atIndex:2]; [enc setTexture:s.vectors[0] atIndex:12];
+    [enc setTexture:s.depth atIndex:13]; [enc setTexture:s.farDepth atIndex:15];
+    [enc setTexture:s.currentLuma[cur] atIndex:16];
+    dispatch(enc,w,h);
+
+    enc = begin(2);  // Shading change pyramid and the far-depth mip.
+    [enc setTexture:s.currentLuma[cur] atIndex:0]; [enc setTexture:s.currentLuma[prev] atIndex:1];
+    [enc setTexture:s.vectors[0] atIndex:2]; [enc setTexture:s.zero atIndex:3];
+    [enc setTexture:s.farDepth atIndex:4]; [enc setTexture:s.pyramid atIndex:13];
+    [enc setTexture:s.farMip atIndex:19];
+    dispatch(enc,w/2,h/2);
+    auto blit = [cb blitCommandEncoder];
+    [blit generateMipmapsForTexture:s.pyramid];
+    [blit endEncoding];
+
+    enc = begin(3);
+    [enc setTexture:s.pyramid atIndex:0]; [enc setTexture:s.shading atIndex:12];
+    dispatch(enc,w/2,h/2);
+
+    enc = begin(4);  // Prepare reactivity and lock new details.
+    [enc setBuffer:s.nearest offset:0 atIndex:0];
+    [enc setTexture:s.vectors[0] atIndex:1]; [enc setTexture:s.depth atIndex:2];
+    [enc setTexture:s.reactive atIndex:3]; [enc setTexture:s.reactive atIndex:4];
+    [enc setTexture:s.accumulation[prev] atIndex:5]; [enc setTexture:s.shading atIndex:6];
+    [enc setTexture:s.currentLuma[cur] atIndex:7]; [enc setTexture:s.zero atIndex:8];
+    [enc setTexture:s.masks atIndex:12]; [enc setTexture:s.newLocks atIndex:13];
+    [enc setTexture:s.accumulation[cur] atIndex:14];
+    dispatch(enc,w,h);
+
+    enc = begin(5);  // The far-depth input is dead after pyramid generation.
+    [enc setTexture:s.zero atIndex:0]; [enc setTexture:s.masks atIndex:1];
+    [enc setTexture:s.vectors[0] atIndex:2]; [enc setTexture:s.luma[prev] atIndex:4];
+    [enc setTexture:s.currentLuma[cur] atIndex:6]; [enc setTexture:s.luma[cur] atIndex:12];
+    [enc setTexture:s.farDepth atIndex:13];  // Luma instability
+    dispatch(enc,w,h);
+
+    enc = begin(6);
+    [enc setTexture:s.zero atIndex:0]; [enc setTexture:s.masks atIndex:1];
+    [enc setTexture:s.vectors[0] atIndex:2]; [enc setTexture:s.history[prev] atIndex:3];
+    [enc setTexture:s.farMip atIndex:5]; [enc setTexture:s.farDepth atIndex:7];
+    [enc setTexture:color atIndex:8]; [enc setTexture:s.history[cur] atIndex:12];
+    [enc setTexture:out atIndex:13]; [enc setTexture:s.newLocks atIndex:14];
+    dispatch(enc,ow,oh);
+    ++s.frame;
+    return true;
+  }
+
+  enc = begin(5);
   [enc setTexture:color atIndex:0]; [enc setTexture:s.light atIndex:1];
   [enc dispatchThreadgroups:MTLSizeMake(w/32,h/32,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
   [enc endEncoding];
@@ -216,16 +335,6 @@ bool Fsr2Scale(plume::RenderCommandList* list, const TemporalInputs& in, float n
   [enc setTexture:s.vectors[cur] atIndex:13]; [enc setTexture:s.depth atIndex:14];
   [enc setTexture:s.lockInput atIndex:15];
   dispatch(enc,w,h);
-
-  enc = begin(5);
-  const float shift[] = {s.lastX - in.jitter_x, s.lastY - in.jitter_y, reset ? 1.f : 0.f, 0};
-  [enc setBytes:shift length:sizeof(shift) atIndex:0];
-  [enc setTexture:depth atIndex:0]; [enc setTexture:motion atIndex:1];
-  [enc setTexture:s.surfaces[prev] atIndex:2]; [enc setTexture:s.surfaces[cur] atIndex:3];
-  [enc setTexture:s.reactive atIndex:4]; [enc setTexture:color atIndex:5];
-  dispatch(enc,w,h);
-  s.lastX = in.jitter_x;
-  s.lastY = in.jitter_y;
 
   enc = begin(2);
   [enc setBuffer:s.nearest offset:0 atIndex:0];

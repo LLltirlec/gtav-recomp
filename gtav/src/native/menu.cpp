@@ -79,6 +79,7 @@ constexpr const char* kSettings[] = {
     "gtav_fps_limit",
     "gtav_native_metalfx_aa",
     "gtav_native_metalfx_framegen",
+    "gtav_native_fsr_framegen",
     "gtav_native_cmaa2",
     "gtav_native_fsr2_cmaa2",
     "gtav_native_tv_look",
@@ -480,40 +481,49 @@ void Build(uint32_t fps, double frame_ms) {
       return;
     }
     // [upscaler][quality] -> preset (Backend's kTaaScale)
-    static constexpr int kPresets[5][5] = {{0, 0, 0, 0, 0}, {10, 12, 13, 14, 11}, {1, 2, 3, 4, 9}, {8, 5, 6, 7, 15}, {16, 17, 18, 19, 16}};
-    static const char* kUpscalers[] = {"Off (the game's FXAA)", "Snapdragon GSR 2", "MetalFX Temporal", "MetalFX Spatial", "AMD FSR 2.2.1"};
-    static const char* kFsr2[] = {"Quality", "Balanced", "Performance", "Ultra Performance"};
+    static constexpr int kPresets[][5] = {
+        {0}, {10, 12, 13, 14, 11}, {1, 2, 3, 4, 9}, {8, 5, 6, 7, 15},
+        {16, 17, 18, 19}, {28, 29, 30, 31}, {20, 21, 22, 23}, {24, 25, 26, 27}};
+    static const char* kUpscalers[] = {
+        "Off (the game's FXAA)", "Snapdragon GSR 2", "MetalFX Temporal", "MetalFX Spatial",
+        "AMD FSR 2.3.4", "AMD FSR 3.1.6", "FSR 4.1.2 Lite", "FSR 4.1.1 Full"};
+    static_assert(IM_ARRAYSIZE(kPresets) == IM_ARRAYSIZE(kUpscalers));
+    static const char* kFsrQualities[] = {"Quality", "Balanced", "Performance", "Ultra Performance"};
     static const char* kQualities[] = {"Native AA (100%)", "Quality (81%)", "Balanced (63%)", "Performance (50%)",
                                        "Xbox 1280x720"};
-    const int preset = std::clamp(std::atoi(rex::cvar::GetFlagByName("gtav_native_metalfx_aa").c_str()), 0, 19);
+    const int preset = std::clamp(std::atoi(rex::cvar::GetFlagByName("gtav_native_metalfx_aa").c_str()), 0, 31);
     int upscaler = 0, quality = 0;
-    for (int u = 1; u < 5; u++)
-      for (int q = 0; q < (u == 4 ? 4 : 5); q++)
+    for (int u = 1; u < IM_ARRAYSIZE(kPresets); u++)
+      for (int q = 0; q < (u >= 4 ? 4 : 5); q++)
         if (kPresets[u][q] == preset) upscaler = u, quality = q;
     auto apply = [&] {
       rex::cvar::SetFlagByName("gtav_native_metalfx_aa", std::to_string(kPresets[upscaler][quality]));
       changed = true;
     };
-    if (ImGui::Combo(wide("Scene upscaling", 240.0f), &upscaler, kUpscalers, 5)) {
+    if (ImGui::Combo(wide("Scene upscaling", 240.0f), &upscaler, kUpscalers, IM_ARRAYSIZE(kUpscalers))) {
       quality = 0;
       apply();
     }
     if (ImGui::IsItemHovered())
       ImGui::SetTooltip("Reconstruct the 3D scene before the game draws its HUD.\n"
-                        "Select MetalFX Temporal or FSR 2 to enable frame generation.\n"
+                        "Select MetalFX Temporal, FSR 2, FSR 3 or FSR 4 to enable frame generation.\n"
                         "Display scaling controls the final picture independently.");
     ImGui::BeginDisabled(upscaler == 0);
-    if (ImGui::Combo(wide("Upscaling quality", 260.0f), &quality, upscaler == 4 ? kFsr2 : kQualities, upscaler == 4 ? 4 : 5)) apply();
+    if (ImGui::Combo(wide("Upscaling quality", 260.0f), &quality, upscaler >= 4 ? kFsrQualities : kQualities, upscaler >= 4 ? 4 : 5)) apply();
     ImGui::EndDisabled();
-    if (upscaler == 4 && ImGui::IsItemHovered())
-      ImGui::SetTooltip("FSR 2 reconstructs the scene before HUD drawing. Lower internal resolutions can soften fine detail.");
+    if (upscaler >= 4 && ImGui::IsItemHovered())
+      ImGui::SetTooltip("FSR reconstructs the scene before HUD drawing. Lower internal resolutions can soften fine detail.");
     else if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
       ImGui::SetTooltip("The share of the resolution the 3D scene is drawn at before the upscaler brings it to full\n"
                         "size. Native AA: full size, anti-aliasing only. Quality, Balanced, Performance: faster and\n"
                         "cooler, a little softer. Xbox 1280x720: the scene at the Xbox's own size, upscaled to the\n"
                         "resolution above.");
+    if (upscaler >= 6) {
+      if (const char* reason = metalfx::Fsr4Issue())
+        ImGui::TextWrapped("%s Using FSR 2 %s.", reason, kFsrQualities[quality == 3 ? 0 : quality]);
+    }
     const char* cmaaFlag = upscaler == 4 ? "gtav_native_fsr2_cmaa2" : "gtav_native_cmaa2";
-    bool cmaa2 = GetBool(cmaaFlag);
+    bool cmaa2 = (upscaler == 3 || upscaler == 4) && GetBool(cmaaFlag);
     ImGui::BeginDisabled(upscaler != 3 && upscaler != 4);
     if (ImGui::Checkbox("CMAA2 anti-aliasing", &cmaa2)) {
       SetBool(cmaaFlag, cmaa2);
@@ -523,22 +533,31 @@ void Build(uint32_t fps, double frame_ms) {
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
       ImGui::SetTooltip("Smooth jagged edges before MetalFX Spatial or after FSR 2. The HUD stays sharp.");
     const char* issue = metalfx::FrameInterpolationIssue();
-    const bool temporal = upscaler == 2 || upscaler == 4;
-    bool framegen = !issue && temporal && GetBool("gtav_native_metalfx_framegen");
-    ImGui::BeginDisabled(issue != nullptr);
-    if (ImGui::Checkbox("Frame generation", &framegen)) {
-      if (framegen && !temporal) {
-        upscaler = 2;
-        apply();
+    const bool temporal = upscaler == 2 || upscaler >= 4;
+    int fg = !temporal ? 0 : GetBool("gtav_native_fsr_framegen") ? 1 :
+             GetBool("gtav_native_metalfx_framegen") ? 2 : 0;
+    const char* modes[] = {"Off", "AMD FSR Frame Generation", "Apple MetalFX"};
+    if (ImGui::BeginCombo(wide("Frame generation", 260.0f), modes[fg])) {
+      for (int i = 0; i < 3; ++i) {
+        ImGui::BeginDisabled(i == 2 && issue);
+        if (ImGui::Selectable(modes[i], fg == i)) {
+          if (i && !temporal) {
+            upscaler = i == 1 ? 5 : 2;
+            quality = 0;
+            apply();
+          }
+          SetBool("gtav_native_metalfx_framegen", i == 2);
+          SetBool("gtav_native_fsr_framegen", i == 1);
+          changed = true;
+        }
+        ImGui::EndDisabled();
       }
-      SetBool("gtav_native_metalfx_framegen", framegen);
-      changed = true;
+      ImGui::EndCombo();
     }
-    ImGui::EndDisabled();
-    if (issue) ImGui::TextWrapped("%s", issue);
-    else if (!temporal) ImGui::TextDisabled("Enabling this switches scene upscaling to MetalFX Temporal.");
+    if (issue) ImGui::TextWrapped("MetalFX: %s", issue);
+    if (!temporal) ImGui::TextDisabled("Enabling interpolation also selects a temporal upscaler.");
     else if (ImGui::IsItemHovered())
-      ImGui::SetTooltip("MetalFX interpolation adds a frame between game frames and can increase latency.");
+      ImGui::SetTooltip("Adds one frame between game frames. May increase latency.");
   };
 #if defined(__APPLE__)
   static const bool hdr_started = GetBool("gtav_native_hdr");

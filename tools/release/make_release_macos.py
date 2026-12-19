@@ -49,6 +49,7 @@ DXC = XR / "thirdparty" / "dxc-bin"
 FS = REPO / "gtav" / "fs"
 
 LICENSES = [
+    (REPO / "tools/release/licenses/FSR4Mac.txt", "third_party/FSR4Mac.txt"),
     (REPO / "gtav/src/native/shaders/fsr2/LICENSE.txt", "third_party/AMD-FSR2.txt"),
     (REPO / "gtav/src/native/shaders/fsr1/license.txt", "third_party/AMD-FSR.txt"),
     (REPO / "tools/release/licenses/Lua.txt", "third_party/Lua.txt"),

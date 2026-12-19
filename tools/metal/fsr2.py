@@ -1,33 +1,40 @@
-"""Generate the checked-in Metal shaders from GPUOpen-Effects/FidelityFX-FSR2 v2.2.1.
-Pass the checkout, DXC executable and compiled fsr2_msl tool as arguments.
-"""
-import pathlib, subprocess, sys, tempfile, shutil
-Path = pathlib.Path
+"""Build the Metal passes from AMD FidelityFX SDK v2.4.0 (FSR 2.3.4 and 3.1.6)."""
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
 root, dxc, translator = sys.argv[1:]
+sdk = Path(root) / 'Kits/FidelityFX'
 dest = Path(__file__).resolve().parents[2] / 'gtav/src/native/shaders/fsr2'
-with tempfile.TemporaryDirectory() as tmp:
-    path = Path(tmp) / 'shaders'
-    shutil.copytree(Path(root) / 'src/ffx-fsr2-api/shaders', path)
-    header = path / 'ffx_fsr2_callbacks_hlsl.h'
-    # Buffer atomics also work on M1. Use a linear allocation for reconstructed depth.
+
+
+def use_depth_buffer(header):
+    # Buffer atomics work on M1. Clamp signed coordinates before linearizing.
     src = header.read_text()
-    import re
-    src = re.sub(r'Texture2D<FfxUInt32>(\s+r[w]?_reconstructed_previous_nearest_depth)', r'StructuredBuffer<FfxUInt32>\1', src)
-    src = re.sub(r'(rw?_reconstructed_previous_nearest_depth)\[(iPxSample|iPxPos)\]', r'\1[\2.y * iRenderSize.x + \2.x]', src)
-    src = src.replace('r_reconstructed_previous_nearest_depth[iPxPos.y * iRenderSize.x + iPxPos.x]',
-                      'r_reconstructed_previous_nearest_depth[min(uint(iPxPos.y), uint(iRenderSize.y-1)) * iRenderSize.x + min(uint(iPxPos.x), uint(iRenderSize.x-1))]')
+    src, count = re.subn(r'Texture2D<FfxUInt32>(\s+rw?_reconstructed_previous_nearest_depth)',
+                         r'StructuredBuffer<FfxUInt32>\1', src)
+    assert count == 2
+    src = src.replace('rw_reconstructed_previous_nearest_depth[iPxSample]',
+                      'rw_reconstructed_previous_nearest_depth[iPxSample.y * iRenderSize.x + iPxSample.x]')
+    src = src.replace('r_reconstructed_previous_nearest_depth[iPxPos]',
+                      'r_reconstructed_previous_nearest_depth[clamp(int(iPxPos.y), 0, iRenderSize.y-1) * iRenderSize.x'
+                      ' + clamp(int(iPxPos.x), 0, iRenderSize.x-1)]')
     header.write_text(src)
 
+
+def smooth_diagonals(upsample):
     # Reuse the Y channel of AMD's 3x3 YCoCg neighborhood (row stride 4).
     # At diagonal silhouettes a narrow Lanczos footprint can select just one
     # side for several phases. Broaden it and compensate the increased weight
     # only when history is trustworthy, without extra texture fetches.
-    upsample = path / 'ffx_fsr2_upsample.h'
     src = upsample.read_text()
     bias = 'const FfxFloat32 fKernelBias = ffxLerp(fKernelBiasMax, fKernelBiasMin, fKernelBiasFactor);'
     weight = 'fColorAndWeight.w *= fUpsampleLanczosWeightScale;'
     if src.count(bias) != 1 or src.count(weight) != 1:
-        raise ValueError('Expected FSR 2.2.1 upsample shader')
+        raise ValueError('Expected FSR 2.3.4 upsample shader')
     src = src.replace(bias, """
     float2 gradient = abs(float2(fSamples[6].x - fSamples[4].x, fSamples[9].x - fSamples[1].x));
     float diagonal = min(gradient.x, gradient.y) / (max(gradient.x, gradient.y) + 0.02f);
@@ -43,23 +50,64 @@ with tempfile.TemporaryDirectory() as tmp:
         fColorAndWeight.w *= max(0.5f, ratio * ratio);
     """)
     upsample.write_text(src)
+
+def adapt_pyramid(shader):
+    # Fixed exposure: only the first far-depth mip from the luminance pyramid
+    # and three shading-change mips are live. Combine their 2x2 reductions,
+    # then use Metal's mip generator instead of cross-group SPD atomics.
+    src = shader.read_text().split('#ifndef FFX_FSR3UPSCALER_THREAD_GROUP_WIDTH')[0]
+    shader.write_text("""
+#define FSR3UPSCALER_BIND_SRV_FARTHEST_DEPTH 4
+#define FSR3UPSCALER_BIND_UAV_FARTHEST_DEPTH_MIP1 7
+""" + src + """
+[numthreads(8,8,1)]
+void CS(uint2 p : SV_DispatchThreadID)
+{
+    uint2 a = 2 * p, b = a + uint2(1,0), c = a + uint2(0,1), d = a + 1;
+    float4 diff = SpdReduce4(SpdLoadSourceImage(a, 0), SpdLoadSourceImage(b, 0),
+                             SpdLoadSourceImage(c, 0), SpdLoadSourceImage(d, 0));
+    SpdStore(p, diff, 0, 0);
+    float depth = LoadFarthestDepth(a) + LoadFarthestDepth(b) + LoadFarthestDepth(c) + LoadFarthestDepth(d);
+    StoreFarthestDepthMip1(p, depth * 0.25f);
+}
+""")
+
+
+def generate(name_prefix, version, passes):
+    use_depth_buffer(gpu / name_prefix / f'ffx_{name_prefix}_callbacks_hlsl.h')
+    if name_prefix == 'fsr2':
+        smooth_diagonals(gpu / 'fsr2/ffx_fsr2_upsample.h')
+    else:
+        adapt_pyramid(path / 'ffx_fsr3upscaler_shading_change_pyramid_pass.hlsl')
     flags = ['-DFFX_GPU=1', '-DFFX_HLSL=1', '-DFFX_HALF=0']
     for name in ['HDR_COLOR_INPUT', 'INVERTED_DEPTH', 'LOW_RESOLUTION_MOTION_VECTORS', 'UPSAMPLE_USE_LANCZOS_TYPE=2',
                  'REPROJECT_USE_LANCZOS_TYPE=0', 'APPLY_SHARPENING=0', 'JITTERED_MOTION_VECTORS=0']:
-        flags.append('-DFFX_FSR2_OPTION_' + (name if '=' in name else name + '=1'))
-    result = '// Generated by tools/metal/fsr2.py from AMD FSR 2.2.1. See LICENSE.txt.\n'
-    for name in ['reconstruct_previous_depth', 'depth_clip', 'lock', 'accumulate']:
+        flags.append(f'-DFFX_{name_prefix.upper()}_OPTION_' + (name if '=' in name else name + '=1'))
+    result = f'// Generated by tools/metal/fsr2.py from AMD FSR {version}. See LICENSE.txt.\n'
+    for name in passes:
         spv = path / 'shader.spv'
         subprocess.run([dxc, '-spirv', '-T', 'cs_6_2', '-E', 'CS', '-HV', '2018', '-fvk-u-shift','12','0',
-                        '-fvk-b-shift','1','0', *flags, path / f'ffx_fsr2_{name}_pass.hlsl', '-Fo', spv], check=True)
+                        '-fvk-b-shift','1','0', '-I', gpu, *flags, path / f'ffx_{name_prefix}_{name}_pass.hlsl', '-Fo', spv], check=True)
         msl = subprocess.check_output([translator, spv], text=True)
         # Bind the actual Depth32Float surface. Only the red channel is used.
         msl = msl.replace('texture2d<float> r_input_depth ', 'depth2d<float> r_input_depth ')
         msl = re.sub(r'= (r_input_depth.read\(.*?\));', r'= float4(\1);', msl)
         # Accumulation traverses threadgroups in reverse Y. Reject padded rows.
-        if name == 'accumulate':
+        if name_prefix == 'fsr2' and name == 'accumulate':
             msl, count = re.subn(r'(int2 (\w+) = int2\(.*gl_LocalInvocationID.xy\);)', r'\1\n    if (any(\2 >= cbFSR2.iDisplaySize)) return;', msl)
             assert count == 1
         msl = '\n'.join(line.rstrip() for line in msl.splitlines()) + '\n'
         result += f'static constexpr char {name}[] = R"FSR(\n' + msl + ')FSR";\n'
-    (dest / 'passes.inc').write_text(result)
+    return result
+
+with tempfile.TemporaryDirectory() as tmp:
+    base = Path(tmp) / 'upscalers/fsr3'
+    gpu = base / 'include/gpu'
+    path = base / 'internal/shaders'
+    for folder in ('api/internal/gpu', 'upscalers/fsr3/include/gpu', 'upscalers/fsr3/internal/shaders'):
+        shutil.copytree(sdk / folder, Path(tmp) / folder)
+    fsr2 = generate('fsr2', '2.3.4', ['reconstruct_previous_depth', 'depth_clip', 'lock', 'accumulate'])
+    fsr3 = generate('fsr3upscaler', '3.1.6', ['prepare_inputs', 'shading_change_pyramid', 'shading_change',
+                                              'prepare_reactivity', 'luma_instability', 'accumulate'])
+    (dest / 'passes.inc').write_text(fsr2)
+    (dest / 'fsr3.inc').write_text(fsr3)

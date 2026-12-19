@@ -25,7 +25,7 @@ struct TemporalInputs {
   bool auto_exposure = true;
 };
 
-// Frame generation (MetalFX frame interpolation, macOS/iOS 26): the frame between the previous
+// Frame generation (AMD FSR or Apple MetalFX): the frame between the previous
 // and this one's HUD-less colour, with this frame's HUD (ui: the finished frame, colour and HUD
 // composited) laid over it. Depth and motion as TemporalInputs, at input_width x input_height.
 struct InterpolateInputs {
@@ -37,6 +37,7 @@ struct InterpolateInputs {
   plume::RenderTexture* output = nullptr;  // RENDER_TARGET | UNORDERED_ACCESS
   uint32_t input_width = 0, input_height = 0;
   float jitter_x = 0, jitter_y = 0;
+  uint32_t frame_index = 0;  // consecutive interpolations since the last cut
   float delta_time = 1.0f / 30.0f;
   float near_plane = 0.1f, far_plane = 10000.0f, fov_degrees = 60.0f, aspect = 16.0f / 9.0f;
   bool reset = false;
@@ -53,17 +54,25 @@ bool SupportsBC();
 bool SpatialUpscale(plume::RenderCommandList* list, plume::RenderTexture* src, uint32_t src_width,
                     uint32_t src_height, plume::RenderTexture* dst, bool hdr_scene = false);
 
-bool Fsr2Scale(plume::RenderCommandList*, const TemporalInputs&, float, float, float, int);
+const char* Fsr4Issue();
+bool Fsr4Scale(plume::RenderCommandList*, const TemporalInputs&, bool lite, bool ultra);
+void ReleaseFsr4();
+bool FsrScale(plume::RenderCommandList*, const TemporalInputs&, bool fsr3, float, float, float, int);
 bool TemporalScale(plume::RenderCommandList* list, const TemporalInputs& in);
 const char* FrameInterpolationIssue();
 bool FrameInterpolationAvailable();
+bool FsrInterpolate(plume::RenderCommandList* list, const InterpolateInputs& in);
 bool Interpolate(plume::RenderCommandList* list, const InterpolateInputs& in);
 #else
 inline bool SupportsBC() { return false; }
-inline bool Fsr2Scale(plume::RenderCommandList*, const TemporalInputs&, float, float, float, int) { return false; }
+inline const char* Fsr4Issue() { return "FSR 4 requires Metal on Apple Silicon."; }
+inline bool Fsr4Scale(plume::RenderCommandList*, const TemporalInputs&, bool, bool) { return false; }
+inline void ReleaseFsr4() {}
+inline bool FsrScale(plume::RenderCommandList*, const TemporalInputs&, bool, float, float, float, int) { return false; }
 inline bool TemporalScale(plume::RenderCommandList*, const TemporalInputs&) { return false; }
 inline const char* FrameInterpolationIssue() { return "Requires Metal."; }
 inline bool FrameInterpolationAvailable() { return false; }
+inline bool FsrInterpolate(plume::RenderCommandList*, const InterpolateInputs&) { return false; }
 inline bool Interpolate(plume::RenderCommandList*, const InterpolateInputs&) { return false; }
 inline bool SpatialUpscale(plume::RenderCommandList*, plume::RenderTexture*, uint32_t, uint32_t,
                            plume::RenderTexture*, bool = false) {

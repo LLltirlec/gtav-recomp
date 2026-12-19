@@ -258,7 +258,8 @@ REXCVAR_DEFINE_INT32(gtav_native_metalfx_aa, GTAV_METALFX_AA_DEFAULT, "GTAV",
                      "scaler instead (anti-aliased by CMAA2 first, gtav_native_cmaa2); 8: CMAA2 alone at 100% "
                      "(the screen's MetalFX upscale of the finished frame still applies); 9: the Xbox's 720p "
                      "upscaled to the render scale; 10-11: as 1 and 9 with Snapdragon GSR 2 (cheaper); 12-14: GSR 2 "
-                     "at 2-4's sizes; 15: spatial from 720p; 16-19: FSR 2.2.1 Quality through Ultra Performance");
+                     "at 2-4's sizes; 15: spatial from 720p; 16-19: FSR 2, "
+                     "20-23: FSR 4 Lite, 24-27: FSR 4 Full, 28-31: FSR 3");
 REXCVAR_DEFINE_INT32(gtav_native_fsr_sharpness, 50, "GTAV",
                      "AMD FSR 1.0 RCAS sharpness from 0 (off) to 100 (maximum)");
 REXCVAR_DEFINE_BOOL(gtav_native_tv_look, false, "GTAV",
@@ -275,9 +276,9 @@ REXCVAR_DEFINE_BOOL(gtav_native_cmaa2, true, "GTAV",
 REXCVAR_DEFINE_BOOL(gtav_native_fsr2_cmaa2, false, "GTAV",
                     "Optional spatial edge filter after FSR 2 temporal reconstruction. Live");
 REXCVAR_DEFINE_BOOL(gtav_native_metalfx_framegen, false, "GTAV",
-                    "Metal (macOS/iOS 26): MetalFX frame generation, a frame interpolated between each two of "
-                    "the game's (30 fps shown as 60), the HUD and menus laid over it unmoved. Needs MetalFX "
-                    "anti-aliasing (its depth and motion). Live");
+                    "MetalFX frame interpolation for temporal upscalers on compatible Apple devices. Live");
+REXCVAR_DEFINE_BOOL(gtav_native_fsr_framegen, false, "GTAV",
+                    "AMD FSR frame interpolation on Metal. Takes precedence over MetalFX frame generation. Live");
 REXCVAR_DEFINE_BOOL(gtav_native_map_r8_writeback, true, "GTAV",
                     "Write tiled 128x128 R8 resolves back to guest memory");
 REXCVAR_DEFINE_BOOL(gtav_native_defer_writebacks, true, "GTAV",
@@ -3043,7 +3044,11 @@ struct Backend::Impl {
     bool ran = false, reset = false;
     bool spatial = false;
     // Presets 10-14: Snapdragon GSR 2 (native_gsr2.hlsl) in place of MetalFX's temporal scaler.
-    bool fsr2 = false;
+    bool fsr = false, fsr4 = false;
+    const char* fsrName() const {
+      if (preset >= 28) return "AMD FSR 3.1.6";
+      return fsr4 ? (preset < 24 ? "FSR 4.1.2 Lite" : "FSR 4.1.1 Full") : "AMD FSR 2.3.4";
+    }
     int phases = 8;
     bool gsr2 = false;
     std::unique_ptr<RenderPipelineLayout> gsr_layout;
@@ -3510,15 +3515,29 @@ struct Backend::Impl {
       RenderBox sbox(0, 0, int32_t(w), int32_t(h));
       list->copyTextureRegion(RenderTextureCopyLocation::Subresource(taa.output.get()),
                               RenderTextureCopyLocation::Subresource(scene->texture.get()), 0, 0, 0, &sbox);
-    } else if (taa.fsr2) {
-      if (!metalfx::Fsr2Scale(list, in, taa.near_plane, taa.far_plane, taa.fov, taa.phases)) {
+    } else if (taa.fsr4 && metalfx::Fsr4Scale(list, in, taa.preset < 24, (taa.preset & 3) == 3)) {
+      // The runtime has encoded the scene directly into taa.output.
+    } else if (taa.fsr) {
+      if (taa.fsr4) {
+        taa.fsr4 = false;
+        taa.reset = in.reset = true;
+        taa.logged = 0;
+        // This frame was already rendered at 1/3 resolution. Resolve it
+        // directly and start FSR 2 at Quality on the next frame.
+        if ((taa.preset & 3) == 3) {
+          InvalidateDrawState();
+          return scene;
+        }
+      }
+      const bool fsr3 = taa.preset >= 28;
+      if (!metalfx::FsrScale(list, in, fsr3, taa.near_plane, taa.far_plane, taa.fov, taa.phases)) {
         taa.failed = true;
-        REXLOG_WARN("[fsr2] Temporal reconstruction failed, disabling until preset changes");
+        REXLOG_WARN("{} temporal reconstruction failed, disabling until preset changes", taa.fsrName());
         return scene;
       }
       // Filter the reconstructed HDR scene only. Keep the temporal history,
       // motion vectors and HUD independent of this optional spatial pass.
-      if (REXCVAR_GET(gtav_native_fsr2_cmaa2)) {
+      if (!fsr3 && REXCVAR_GET(gtav_native_fsr2_cmaa2)) {
         if (auto* aa = RunCmaa2(list, result, taa.output_descriptor, taa.output_format, ow, oh))
           result = aa;
       }
@@ -3547,7 +3566,7 @@ struct Backend::Impl {
     if (dumping) DumpTarget(list, out, 0x77);  // the anti-aliased scene as the resolve reads it
     if (taa.logged++ == 0)
       REXLOG_INFO("[metal] {} {}x{} -> {}x{} (camera {}, depth descriptor {})",
-                  taa.fsr2 ? "AMD FSR 2.2.1" : taa.spatial ? "MetalFX spatial upscaling of the scene" : taa.gsr2 ? "Snapdragon GSR 2" : "MetalFX anti-aliasing",
+                  taa.fsr ? taa.fsrName() : taa.spatial ? "MetalFX spatial upscaling of the scene" : taa.gsr2 ? "Snapdragon GSR 2" : "MetalFX anti-aliasing",
                   w, h, ow, oh,
                   taa.camera ? "found" : "missing", depth->descriptor);
     taa.ran = !taa.spatial && !taa.gsr2;  // (frame generation needs the motion pass)
@@ -3574,7 +3593,7 @@ struct Backend::Impl {
     taa.far_plane = std::isfinite(fr) && fr > taa.near_plane ? fr : 100000.0f;
   }
 
-  // MetalFX frame generation (--gtav_native_metalfx_framegen). The frame interpolator needs the
+  // Frame generation (AMD FSR or Apple MetalFX). The frame interpolator needs the
   // frame without its HUD: GTA V's post-processing ends with a resolve of the finished 3D image
   // (1280x720, 8_8_8_8), one full-screen draw puts it into the target the HUD is then drawn into,
   // and that target is resolved to the front buffer. Right after that draw, the target is copied
@@ -3591,6 +3610,8 @@ struct Backend::Impl {
     std::unique_ptr<RenderTexture> output;
     uint32_t output_descriptor = 0, output_width = 0, output_height = 0;
     RenderFormat output_format = RenderFormat::UNKNOWN;
+    bool amd = false, enabled = false;
+    uint32_t age = 0;
     bool requested = false, for_hdr = false, captured = false, failed = false;
     uint32_t previous_slot = Backend::kFramesInFlight;
     uint32_t logged = 0;
@@ -3635,13 +3656,17 @@ struct Backend::Impl {
   bool PrepareFrameGen() {
     const auto& copy = hdr_copies[slot];
     const uint32_t prev = fg.previous_slot;
+    const uint32_t age = fg.age;
+    fg.age = 0;
     fg.previous_slot = Backend::kFramesInFlight;
     if (!fg.requested || !fg.captured || !taa.ran || front_w != copy.width || front_h != copy.height)
       return false;
     fg.previous_slot = slot;
     if (taa.reset || prev != (slot + Backend::kFramesInFlight - 1) % Backend::kFramesInFlight) return false;
     const auto& history = hdr_copies[prev];
-    return history.width == copy.width && history.height == copy.height && history.format == copy.format;
+    if (history.width != copy.width || history.height != copy.height || history.format != copy.format) return false;
+    fg.age = std::min(age + 1, 10u);
+    return true;
   }
 
   uint32_t FrameGen(RenderCommandList* list, RenderTexture* front, float delta_time) {
@@ -3677,21 +3702,23 @@ struct Backend::Impl {
     in.input_width = taa.width, in.input_height = taa.height;
     in.jitter_x = taa.jitter[0] * taa.scene_scale;
     in.jitter_y = taa.jitter[1] * taa.scene_scale;
-    in.share_scaler = !taa.fsr2;
+    in.share_scaler = !taa.fsr;
+    in.frame_index = fg.age;
     in.delta_time = delta_time;
     in.near_plane = taa.near_plane, in.far_plane = taa.far_plane;
     in.fov_degrees = taa.fov, in.aspect = taa.aspect;
     in.reset = taa.reset;
     in.depth_reversed = true;
-    if (!metalfx::Interpolate(list, in)) {
+    const char* provider = fg.amd ? "AMD FSR" : "MetalFX";
+    if (!(fg.amd ? metalfx::FsrInterpolate(list, in) : metalfx::Interpolate(list, in))) {
       fg.failed = true;
-      REXLOG_WARN("[metal] MetalFX frame generation is not available on this device (needs macOS/iOS 26); off");
+      REXLOG_WARN("[metal] {} frame generation failed, disabling until settings change", provider);
       return 0;
     }
     Transition(list, fg.output.get(), RenderTextureLayout::SHADER_READ);
     if (fg.logged++ == 0)
-      REXLOG_INFO("[metal] MetalFX frame generation {}x{} (motion {}x{}, fov {:.1f}, aspect {:.3f}, near {:.3f}, far {:.0f})",
-                  front_w, front_h, taa.width, taa.height, taa.fov, taa.aspect, taa.near_plane, taa.far_plane);
+      REXLOG_INFO("[metal] {} frame generation {}x{} (motion {}x{}, fov {:.1f}, aspect {:.3f}, near {:.3f}, far {:.0f})",
+                  provider, front_w, front_h, taa.width, taa.height, taa.fov, taa.aspect, taa.near_plane, taa.far_plane);
     return fg.output_descriptor;
   }
 
@@ -9245,13 +9272,22 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   // 9: Xbox base, the scene at the Xbox's 1280x720 and MetalFX's temporal scaler up to the render
   // scale (1.5: 1920x1080), whatever it is.
   // 10-11: as 1 and 9 with Snapdragon GSR 2 instead of MetalFX's temporal scaler (cheaper: phones);
-  // 12-14: GSR 2 at 2-4's sizes. 15: spatial from 720p; 16-19: FSR 2.2.1 Quality through Ultra Performance.
+  // 12-14: GSR 2 at 2-4's sizes. 15: spatial from 720p; 16-31: four quality levels per FSR mode.
   // (0 in kTaaScale: the Xbox's 720p.)
   static constexpr float kTaaScale[20] = {1.0f, 1.0f, 0.8f, 0.6f, 0.5f, 0.8f, 0.6f, 0.5f,
                                           1.0f, 0.0f, 1.0f, 0.0f, 0.8f, 0.6f, 0.5f, 0.0f,
                                           1.f/1.5f, 1.f/1.7f, 0.5f, 1.f/3.f};
-  const int32_t taa_preset = std::clamp(REXCVAR_GET(gtav_native_metalfx_aa), 0, 19);
+  const int32_t taa_preset = std::clamp(REXCVAR_GET(gtav_native_metalfx_aa), 0, 31);
+  const bool wantsFsr4 = taa_preset >= 20 && taa_preset <= 27;
   if (s.taa.preset != taa_preset) {
+    // Keep compiled Metal pipelines across FSR 4 quality changes. The reset
+    // below invalidates history, and the runtime tracks the selected model.
+    if (s.taa.preset >= 20 && s.taa.preset <= 27 && (!wantsFsr4 || metalfx::Fsr4Issue())) metalfx::ReleaseFsr4();
+    s.taa.fsr4 = wantsFsr4 && !metalfx::Fsr4Issue();
+    if (wantsFsr4 && !s.taa.fsr4)
+      REXLOG_WARN("[fsr4] {} Using FSR 2.", metalfx::Fsr4Issue());
+    s.fg.failed = false;
+    s.fg.logged = 0;
     s.taa.preset = taa_preset;
     s.taa.failed = false;
     s.taa.logged = 0;
@@ -9260,25 +9296,29 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   }
   s.taa.active = g_metal && taa_preset > 0 && !s.taa.failed;
   s.taa.spatial = (taa_preset >= 5 && taa_preset <= 8) || taa_preset == 15;
-  s.taa.fsr2 = taa_preset >= 16;
+  s.taa.fsr = taa_preset >= 16;
   s.taa.gsr2 = taa_preset >= 10 && taa_preset <= 14;
   // In sixteenths: every 16-pixel boundary of the Xbox's 1280x720 stays on a whole pixel (the
   // predicated-tiling split at row 384, the sun lighting's 16x16 tiles). At 0.6 the split fell at
   // 230.4 and a dark line ran across the screen there when looking down in the sun.
+  // The FSR upscalers share the four quality ratios.
+  // Do not cold-start FSR 2 at 3x after an unavailable Ultra Performance model.
+  const bool ultraFallback = wantsFsr4 && !s.taa.fsr4 && (taa_preset & 3) == 3;
+  const int scaleIndex = ultraFallback ? 16 : taa_preset >= 16 ? 16 + (taa_preset & 3) : taa_preset;
   s.taa.scene_scale = !s.taa.active   ? s.rs
-                      : kTaaScale[taa_preset] == 0.0f ? std::min(1.0f, s.rs)
-                                        : std::max(1.0f, std::round(kTaaScale[taa_preset] * s.rs * 16.0f)) / 16.0f;
+                      : kTaaScale[scaleIndex] == 0.0f ? std::min(1.0f, s.rs)
+                                        : std::max(1.0f, std::round(kTaaScale[scaleIndex] * s.rs * 16.0f)) / 16.0f;
   s.taa.camera = false;
   s.cam_votes_n = 0;
   s.taa.has_view_inverse = false;
   s.taa.resolve_command = ~size_t(0);
   if (s.taa.active) {
     const float ratio = s.rs / s.taa.scene_scale;
-    s.taa.phases = s.taa.fsr2 ? std::max(1, int(8 * ratio * ratio)) : 8;
+    s.taa.phases = s.taa.fsr ? std::max(1, int(8 * ratio * ratio)) : 8;
     const uint32_t phase = uint32_t(s.frame % s.taa.phases) + 1;
     s.taa.jitter[0] = s.taa.spatial ? 0.0f : Impl::Halton(phase, 2) - 0.5f;
     s.taa.jitter[1] = s.taa.spatial ? 0.0f : Impl::Halton(phase, 3) - 0.5f;
-    if (s.taa.fsr2) {
+    if (s.taa.fsr) {
       // The projection uses guest pixels. AMD expects a subpixel offset in render pixels.
       for (float& offset : s.taa.jitter) offset /= s.taa.scene_scale;
     }
@@ -9302,8 +9342,16 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   s.taa.ran = false;
   s.taa.gbuffer_stencil = 0;
   s.fg.hudless_command = ~size_t(0);
-  s.fg.requested = s.taa.active && !s.taa.spatial && !s.taa.gsr2 && !s.fg.failed &&
-                   REXCVAR_GET(gtav_native_metalfx_framegen) && metalfx::FrameInterpolationAvailable();
+  const bool amd = g_metal && REXCVAR_GET(gtav_native_fsr_framegen);
+  const bool enabled = amd || (g_metal && REXCVAR_GET(gtav_native_metalfx_framegen) && metalfx::FrameInterpolationAvailable());
+  if (s.fg.amd != amd || s.fg.enabled != enabled) {
+    s.fg.amd = amd;
+    s.fg.enabled = enabled;
+    s.fg.previous_slot = Backend::kFramesInFlight;
+    s.fg.logged = 0;
+    s.fg.failed = false;
+  }
+  s.fg.requested = enabled && s.taa.active && !s.taa.spatial && !s.taa.gsr2 && !s.fg.failed;
   if (s.fg.requested || s.fg.for_hdr) {
     size_t last = ~size_t(0), before = ~size_t(0);
     for (size_t ci = s.taa.active ? s.taa.resolve_command + 1 : 0; ci < f.commands.size(); ci++) {
@@ -9840,7 +9888,7 @@ std::string Backend::CaptureReport() {
   out += fmt::format("render scale {:.3f}, scene scale {:.3f}, front {}x{} format {}, MetalFX spatial output {}x{}\n",
                      s.rs, s.taa.scene_scale, s.front_w, s.front_h, uint32_t(s.front_format), s.upscale_w, s.upscale_h);
   out += fmt::format("{}: {} (scene {}x{} -> {}), history reset {}, frame generation {}\n",
-                     s.taa.fsr2 ? "AMD FSR 2.2.1" : s.taa.gsr2 ? "GSR 2" : "MetalFX",
+                     s.taa.fsr ? s.taa.fsrName() : s.taa.gsr2 ? "GSR 2" : "MetalFX",
                      !s.taa.active ? "off" : s.taa.spatial ? "spatial" : "temporal", s.taa.width, s.taa.height,
                      s.taa.output_width, s.taa.reset, s.fg.captured ? "HUD-less copy taken" : "off");
   out += fmt::format("tile split row {}\n", s.tile_split);
