@@ -156,7 +156,7 @@ bool TemporalScale(plume::RenderCommandList* list, const TemporalInputs& in) {
 
 bool FrameInterpolationAvailable() {
 #ifdef GTAV_HAS_METALFX_FRAME_INTERPOLATION
-  if (@available(macOS 26.0, iOS 26.0, *)) {
+  if (@available(macOS 26.0, iOS 26.0, macOS 27.0, iOS 27.0, *)) {
     static const bool available = [] {
       id<MTLDevice> device = MTLCreateSystemDefaultDevice();
       return device != nil && [MTLFXFrameInterpolatorDescriptor supportsDevice:device];
