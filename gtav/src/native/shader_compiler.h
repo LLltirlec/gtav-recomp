@@ -9,6 +9,16 @@
 #include "shader_cache_version.h"
 
 namespace gtav::native {
+// The tile classification variant's suffix (shader_compiler.cpp kVariants, backend.cpp
+// TileOverride). Android's adds a third edit (#94), so it has a name of its own: made again over an
+// existing "_tiles2".
+#ifdef __ANDROID__
+inline constexpr const char* kTileVariantSuffix = "_tiles3";
+#else
+inline constexpr const char* kTileVariantSuffix = "_tiles2";
+#endif
+
+
 
 // Called for every shader the game creates; queues the ones without SPIR-V.
 void OnShaderCreated(const uint8_t* container, size_t size, uint64_t hash, bool pixel);

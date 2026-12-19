@@ -172,8 +172,10 @@ struct Variant {
   const char* suffix;
   const char* find;
   const char* replace;
-  const char* find2 = nullptr;  // optional second line
+  const char* find2 = nullptr;  // optional second and third lines
   const char* replace2 = nullptr;
+  const char* find3 = nullptr;
+  const char* replace3 = nullptr;
 };
 constexpr Variant kVariants[] = {
     // Tile classification (--gtav_native_tile_penumbra_all, Backend::TileOverride). The game adds
@@ -186,8 +188,19 @@ constexpr Variant kVariants[] = {
     // and kept the target's old contents (light 16x16 squares in shade, often on the phone, whose
     // point-sampled shadows give more exact zeros). The second line keeps non-sky tiles above it.
     // "_tiles2": made again over an older "_tiles" variant.
-    {"ps_D258EBE32001470C", "_tiles2", "r0.y = select(r0.y > 0.0, c255.x, c255.y);", "r0.y = c255.x;",
-     "oC0.z = select(r0.w > 0.0, r1.x, c255.z);", "oC0.z = select(r0.w > 0.0, max(r1.x, 0.0625), c255.z);"},
+    // Android ("_tiles3", #94, found and measured by @link2hearth on an Adreno 840): no tile is
+    // classified as sky. A tile is sky when all four of its depth fetches (s12) read the far plane;
+    // on Adreno thin geometry in front of the sky (poles, lamp posts, railings) is missing from that
+    // depth, so its tiles got no sun pass and kept the target's old contents (flat gray 16x16
+    // squares). Sky tiles going through the sun pass cost nothing measurable there (+-0.3 ms).
+    {"ps_D258EBE32001470C", kTileVariantSuffix, "r0.y = select(r0.y > 0.0, c255.x, c255.y);", "r0.y = c255.x;",
+     "oC0.z = select(r0.w > 0.0, r1.x, c255.z);", "oC0.z = select(r0.w > 0.0, max(r1.x, 0.0625), c255.z);",
+#ifdef __ANDROID__
+     "r0.w = c255.w >= r0.x;", "r0.w = 1.0;"
+#else
+     nullptr, nullptr
+#endif
+    },
 };
 
 bool VariantsOnDisk(const std::string& name) {
@@ -221,6 +234,15 @@ bool CompileVariants(const std::string& name, const fs::path& hlsl) {
         continue;
       }
       text.replace(at2, std::strlen(v.find2), v.replace2);
+    }
+    if (v.find3) {
+      size_t at3 = text.find(v.find3);
+      if (at3 == std::string::npos || text.find(v.find3, at3 + 1) != std::string::npos) {
+        REXLOG_WARN("[native] shader variant {}{}: the third line to replace was not found exactly once", name, v.suffix);
+        ok = false;
+        continue;
+      }
+      text.replace(at3, std::strlen(v.find3), v.replace3);
     }
     const fs::path out = CacheDir() / (name + v.suffix + ".hlsl");
     std::ofstream(out) << text;

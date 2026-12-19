@@ -1628,7 +1628,17 @@ class Installer {
                 L"@" + gen(rsp), gen(pkg / L"link" / L"libgtav_fast.so"), gen(pkg / L"link" / L"librexruntime.so")};
     Child c;
     if (!c.Start(cmd, build, log)) return SetError(L"Could not start ld.lld");
-    if (c.Poll(INFINITE) != 0) return SetError(L"Linking failed:\n" + Widen(Tail(log, 1500)));
+    if (c.Poll(INFINITE) != 0) {
+      // On the phone lld sometimes crashes partway (no message past LLVM's "PLEASE submit a bug
+      // report"; 2 of 4 links on a Galaxy S23 FE, the next try linked): most likely a race in its
+      // multithreaded link. Once more on one thread, keeping the first log.
+      Log(L"Linking failed, trying again on one thread:\n" + Widen(Tail(log, 600)));
+      fs::path log2 = data_ / L"logs" / L"link_android_retry.log";
+      cmd.insert(cmd.begin() + 3, L"--threads=1");
+      Child c2;
+      if (!c2.Start(cmd, build, log2)) return SetError(L"Could not start ld.lld");
+      if (c2.Poll(INFINITE) != 0) return SetError(L"Linking failed:\n" + Widen(Tail(log2, 1500)));
+    }
     std::error_code ec;
     fs::rename(tmp, out, ec);
     if (ec) return SetError(L"Could not put libgtav_game.so in place: " + Widen(ec.message()));
@@ -1741,7 +1751,9 @@ class Installer {
     // Android takes every shader's constants from uniform buffers (make_spirv.sh).
     static const std::set<std::string> kNoUboIos = {"ps_6A340C638FB8D4C2", "vs_5338696E6825DEA1"};
     // The tile override (shader_compiler.cpp kVariants, backend.cpp TileOverride).
-    static const std::string kTileShader = "ps_D258EBE32001470C", kTileSuffix = "_tiles2";
+    // Android: "_tiles3", with a third edit (no tile classified as sky: #94).
+    static const std::string kTileShader = "ps_D258EBE32001470C";
+    const std::string kTileSuffix = android ? "_tiles3" : "_tiles2";
     static const std::pair<std::string, std::string> kTileEdits[] = {
         {"r0.y = select(r0.y > 0.0, c255.x, c255.y);", "r0.y = c255.x;"},
         {"oC0.z = select(r0.w > 0.0, r1.x, c255.z);", "oC0.z = select(r0.w > 0.0, max(r1.x, 0.0625), c255.z);"}};
@@ -1805,7 +1817,9 @@ class Installer {
       // and fully shadowed tiles still get the per-pixel sun draw (no light 16x16 squares).
       if (name == kTileShader) {
         std::string t = text;
-        for (auto& [find, repl] : kTileEdits) {
+        std::vector<std::pair<std::string, std::string>> edits(std::begin(kTileEdits), std::end(kTileEdits));
+        if (android) edits.push_back({"r0.w = c255.w >= r0.x;", "r0.w = 1.0;"});
+        for (auto& [find, repl] : edits) {
           size_t at = t.find(find);
           if (at == std::string::npos) return false;
           t.replace(at, find.size(), repl);

@@ -4095,6 +4095,23 @@ index c7c440d..95eaccf 100644
    bool is_queued = false;
    sdl_pumpevents_queued_.compare_exchange_strong(is_queued, true);
    if (!is_queued) {
+diff --git a/src/kernel/xam/apps/xmp_app.cpp b/src/kernel/xam/apps/xmp_app.cpp
+index a5e9088..c5684d9 100644
+--- a/src/kernel/xam/apps/xmp_app.cpp
++++ b/src/kernel/xam/apps/xmp_app.cpp
+@@ -38,10 +38,6 @@ XmpApp::XMPGetStatus
+ X_HRESULT XmpApp::XMPGetStatus(uint32_t state_ptr) {
+-  if (!XThread::GetCurrentThread()->main_thread()) {
+-    // Some stupid games will hammer this on a thread - induce a delay
+-    // here to keep from starving real threads.
+-    rex::thread::Sleep(std::chrono::milliseconds(1));
+-  }
+-
++  // No delay here (Xenia slept 1 ms off the main thread, for games that poll this in a loop): GTA V
++  // calls it every frame from a worker its main thread waits on, so the sleep was in every frame.
+   REXKRNL_TRACE("XMPGetStatus({:08X})", state_ptr);
+   memory::store_and_swap<uint32_t>(memory_->TranslateVirtual(state_ptr),
+                                    static_cast<uint32_t>(state_));
 diff --git a/src/kernel/xam/xam_info.cpp b/src/kernel/xam/xam_info.cpp
 index 1fda053..7c65432 100644
 --- a/src/kernel/xam/xam_info.cpp

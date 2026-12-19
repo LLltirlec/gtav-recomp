@@ -83,6 +83,7 @@ constexpr const char* kSettings[] = {
     "gtav_native_render_scale",
 #if !GTAV_MENU_PHONE
     "gtav_fullscreen",
+    "gtav_native_texture_budget_mb",
     "mnk_mouse",
     "mnk_sensitivity",
     "audio_force_stereo",
@@ -139,6 +140,20 @@ void ApplyPreset(bool best) {
 #endif
   SaveSettings();
 }
+
+#if !GTAV_MENU_PHONE
+// "Low-end PC" (#98, #136: 4-core laptops with 8 GB shared with integrated graphics): "Max
+// performance", then 960x540 for the GPU (from the next start), 30 fps like the Xbox (the game's
+// threads get through each frame with time to spare instead of fighting for the cores) and a
+// smaller texture cache (less memory to page out).
+void ApplyLowEndPreset() {
+  ApplyPreset(false);
+  rex::cvar::SetFlagByName("gtav_native_render_scale", "0.750000");
+  rex::cvar::SetFlagByName("gtav_fps_limit", "30");
+  rex::cvar::SetFlagByName("gtav_native_texture_budget_mb", "384");
+  SaveSettings();
+}
+#endif
 
 void EnsureContext(uint32_t h) {
   if (g_context) return;
@@ -336,7 +351,11 @@ void Build(uint32_t fps, double frame_ms) {
   if (ImGui::Button("Best image")) ApplyPreset(true);
   ImGui::SameLine();
   if (ImGui::Button("Max performance")) ApplyPreset(false);
-  ImGui::TextDisabled("Compare the fps above after switching.");
+#if !GTAV_MENU_PHONE
+  ImGui::SameLine();
+  if (ImGui::Button("Low-end PC")) ApplyLowEndPreset();
+  ImGui::TextDisabled("Compare the fps above after switching. Low-end PC: 960x540 (next start), 30 fps.");
+#endif
   ImGui::Separator();
 
   bool changed = false;

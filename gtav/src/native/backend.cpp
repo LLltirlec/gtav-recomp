@@ -50,6 +50,7 @@
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <cctype>
 #include <unordered_map>
 #include <unordered_set>
 #include <bit>
@@ -254,14 +255,10 @@ REXCVAR_DEFINE_BOOL(gtav_native_resolve_discard, true, "GTAV",
                     "Native renderer: resolve copies over a whole destination do not load its old contents");
 REXCVAR_DEFINE_BOOL(gtav_native_defer_clears, true, "GTAV",
                     "Native renderer: apply resolve clears in the target's next render pass instead of a pass of their own");
-// Android's Adreno drivers draw gray lighting tiles with the copy path (#94).
-// Apple keeps the copy path for steady exposure (#75).
-#ifdef __ANDROID__
-constexpr bool kDefaultFetchResolves = true;
-#else
-constexpr bool kDefaultFetchResolves = false;
-#endif
-REXCVAR_DEFINE_BOOL(gtav_native_fetch_resolves, kDefaultFetchResolves, "GTAV",
+REXCVAR_DEFINE_BOOL(gtav_native_restamp_writebacks, true, "GTAV",
+                    "Small resolves copied back into guest memory are checked for CPU overwrites like the rest "
+                    "(#24, #89, #137: a headshot drawn on road decals after streaming reused its memory)");
+REXCVAR_DEFINE_BOOL(gtav_native_fetch_resolves, false, "GTAV",
                     "Experimental in-pass colour resolves when available (requires input attachments)");
 REXCVAR_DEFINE_INT32(gtav_native_fetch_debug, 0, "GTAV",
                      "Diagnostic: in-pass resolves store 1 magenta, 2 source + red, 3 source with alpha 1, 4 a green clear");
@@ -291,6 +288,10 @@ REXCVAR_DEFINE_STRING(gtav_native_fetch_range, "", "GTAV",
                       "Diagnostic: in-pass resolves only for this frame's candidates lo:hi (ordinal, hi exclusive)");
 REXCVAR_DEFINE_INT32(gtav_native_storage_max_texels, 640 * 360, "GTAV",
                      "Native renderer: in-pass/compute resolves only into destinations up to this many texels");
+REXCVAR_DEFINE_BOOL(gtav_native_compute_resolves_adreno8, true, "GTAV",
+                    "Android, Adreno 8xx: colour resolves as compute dispatches even with "
+                    "gtav_native_compute_resolves off (#133: the render-pass resolves left every surface out of "
+                    "the sun pitch black on an Adreno 850; the S23 FE's Adreno 740 is right without it and ~4 fps faster)");
 REXCVAR_DEFINE_BOOL(gtav_native_compute_resolves, false, "GTAV",
                     "Tile GPUs (Metal): colour resolves as compute dispatches instead of a render pass each "
                     "(slower on the M1: storage usage on the resolve textures costs more than the passes it saves)");
@@ -1717,6 +1718,7 @@ struct Backend::Impl {
     uint32_t size = 0;
     uint64_t checked_frame = ~0ull;
     bool written_back = false;  // small resolves copied into guest memory (FrameComplete)
+    uint32_t pending_copies = 0;  // writebacks queued and not yet copied (restamped after each)
   };
   std::unordered_map<uint32_t, ResolveStamp> resolve_stamps;
   uint32_t stale_resolves_logged = 0;
@@ -2796,7 +2798,21 @@ struct Backend::Impl {
       memory_pipeline = device->createComputePipeline(cp);
     }
     // Compute colour resolves (tile GPUs): see native_resolve_compute.comp and ComputeResolve.
-    if (!rect_gs && REXCVAR_GET(gtav_native_compute_resolves)) {
+    bool want_compute_resolves = REXCVAR_GET(gtav_native_compute_resolves);
+#ifdef __ANDROID__
+    {
+      // "Adreno (TM) 850": the 8xx generation (#133).
+      const std::string gpu = device->getDescription().name;
+      const size_t at = gpu.find("Adreno (TM) 8");
+      if (REXCVAR_GET(gtav_native_compute_resolves_adreno8) && at != std::string::npos &&
+          gpu.size() >= at + 15 && std::isdigit(uint8_t(gpu[at + 13])) && std::isdigit(uint8_t(gpu[at + 14])) &&
+          !want_compute_resolves) {
+        want_compute_resolves = true;
+        REXLOG_INFO("[native] {}: compute colour resolves (gtav_native_compute_resolves_adreno8)", gpu);
+      }
+    }
+#endif
+    if (!rect_gs && want_compute_resolves) {
       RenderDescriptorSetBuilder textures, dest;
       textures.begin();
       textures.addTexture(0, kTextureDescriptors);
@@ -2919,7 +2935,7 @@ struct Backend::Impl {
       std::string dir = REXCVAR_GET(gtav_native_spirv_dir);
       if (dir.empty()) dir = DefaultSpirvDir();
       std::error_code ec;
-      present = FindSpirvCacheStem("ps_D258EBE32001470C_tiles2", !REXCVAR_GET(gtav_native_compile),
+      present = FindSpirvCacheStem(std::string("ps_D258EBE32001470C") + kTileVariantSuffix, !REXCVAR_GET(gtav_native_compile),
                                   [&](const std::string& stem) {
         return std::filesystem::exists(dir + "/" + stem + ".spv", ec);
       });
@@ -2950,7 +2966,7 @@ struct Backend::Impl {
     // The tile override is <hash>_tiles2.spv, a variant the shader compiler makes from the game's own
     // shader (shader_compiler.cpp kVariants).
     const std::string base = fmt::format("{}_{:016X}", pixel ? "ps" : "vs", hash);
-    const std::string variant = tile_override ? base + "_tiles2" : base;
+    const std::string variant = tile_override ? base + kTileVariantSuffix : base;
     auto read_shader = [&](const std::string& filename) {
       std::unique_ptr<RenderShader> result;
       if (FILE* f = std::fopen(fmt::format("{}/{}", dir, filename).c_str(), "rb")) {
@@ -3158,11 +3174,12 @@ struct Backend::Impl {
       pre = PreHashed(b.pre_index);
     else
       prehash_misses += prehash_on;
-    content = pre ? pre->raw : Hash(guest, guest_size);
+    // A cold or resized entry cannot hit. Hash only the copy used by conversion.
+    const bool comparable = b.buffer && b.size == host_size;
+    content = comparable ? (pre ? pre->raw : Hash(guest, guest_size)) : 0;
     if (prehash_on && guest_size <= kSmallBuffer) prehash_next.push_back({key, guest, guest_size, {}});
     b.full_frame = frame;
-    if (guest_size > kSmallBuffer) b.sampled = SampledHash(guest, guest_size);
-    if (!b.buffer || b.content != content || b.size != host_size) {
+    if (!comparable || b.content != content) {
       // Guest streaming can rewrite a buffer between the cache lookup and conversion.
       // Cache the hash of the same bytes we convert so stale geometry is rechecked next frame.
       if (guest_buffer_scratch.size() < guest_size) guest_buffer_scratch.resize(size_t(guest_size));
@@ -3179,6 +3196,8 @@ struct Backend::Impl {
       conv_draws[3]++;
       b.content = content;
       b.size = host_size;
+    } else if (guest_size > kSmallBuffer) {
+      b.sampled = SampledHash(guest, guest_size);
     }
     b.checked_frame = frame;
     return b.buffer.get();
@@ -4779,7 +4798,9 @@ struct Backend::Impl {
       uint32_t host_stride = vl.host_stride[s];
       const bool snapped = d.snap_vertices && !inline_data && !indirect;
       if (snapped) vertices = d.snap_vertices;  // the snapshot starts at vertex snap_first
-      if (!d.indexed && !rect_cpu && !indirect) {
+      // Live streams can be shorter than the draw (e.g. four records for a repeated quad).
+      // Validate the rebased range only for draw-local data.
+      if (!d.indexed && !rect_cpu && !indirect && (snapped || inline_data)) {
         const int64_t first = int64_t(d.start) - (snapped ? d.snap_first : 0);
         if (first < 0 || first + d.count > vertices) {
           stat_skipped++;
@@ -5127,7 +5148,7 @@ struct Backend::Impl {
                                 : d.index_address   ? mem->TranslatePhysical(d.index_address) : nullptr;
     uint32_t index_bytes = d.inline_index_size ? d.inline_index_size : d.snap_index_size ? d.snap_index_size : d.index_size;
     const uint32_t index_unit = d.index32 ? 4 : 2;
-    if (d.indexed && !rect_cpu && (!index_data || (uint64_t(first_index) + d.count) * index_unit > index_bytes)) {
+    if (d.indexed && !rect_cpu && !index_data) {
       stat_skipped++;
       return;
     }
@@ -5138,7 +5159,7 @@ struct Backend::Impl {
       // Metal has no fans, MoltenVK draws nothing).
       const bool quad = d.primitive == 13;
       uint32_t tris = quad ? d.count / 4 * 2 : d.count >= 3 ? d.count - 2 : 0;
-      if (!tris) {
+      if (!tris || uint64_t(d.count) * 3 * sizeof(uint32_t) > kUploadChunk) {
         stat_skipped++;
         return;
       }
@@ -5147,7 +5168,9 @@ struct Backend::Impl {
       const uint8_t* guest = d.indexed ? index_data : nullptr;
       auto index = [&](uint32_t i) -> uint32_t {
         if (!d.indexed) return d.start + i - snap_first;
-        const auto* at = guest + (uint64_t(first_index) + i) * index_unit;
+        const uint64_t offset = (uint64_t(first_index) + i) * index_unit;
+        if (offset + index_unit > index_bytes) return 0;
+        const auto* at = guest + offset;
         return index_unit == 4 ? be32(at) : uint32_t(at[0] << 8 | at[1]);
       };
       if (quad) {
@@ -5165,7 +5188,22 @@ struct Backend::Impl {
       const uint8_t* guest = index_data;
       auto swap = [&](uint8_t* out, const uint8_t* source) { SwapIndices(out, source, index_bytes, index_unit); };
       RenderBufferReference ib_ref;
-      if (inline_indices) {  // CPU-written per draw: per-frame upload memory, never cached
+      uint32_t draw_start = first_index;
+      if (uint64_t(first_index) + d.count > index_bytes / index_unit) {
+        // Upload only the requested slice. Never read a partial index or cache its zero padding.
+        if (uint64_t(d.count) * index_unit > kUploadChunk) {
+          stat_skipped++;
+          return;
+        }
+        const uint32_t available = index_bytes / index_unit;
+        const uint32_t valid = first_index < available ? (available - first_index) * index_unit : 0;
+        index_bytes = d.count * index_unit;
+        auto a = upload.Allocate(index_bytes, 16);
+        if (valid) SwapIndices(a.cpu, guest + size_t(first_index) * index_unit, valid, index_unit);
+        std::memset(a.cpu + valid, 0, index_bytes - valid);
+        ib_ref = RenderBufferReference(a.buffer, a.offset);
+        draw_start = 0;
+      } else if (inline_indices) {  // CPU-written per draw: per-frame upload memory, never cached
         auto a = upload.Allocate(index_bytes, 16);
         ConvertInto(a.cpu, index_bytes, [&](uint8_t* out) { swap(out, guest); });
         ib_ref = RenderBufferReference(a.buffer, a.offset);
@@ -5176,7 +5214,7 @@ struct Backend::Impl {
       }
       RenderIndexBufferView view(ib_ref, index_bytes, d.index32 ? RenderFormat::R32_UINT : RenderFormat::R16_UINT);
       BindIndexBuffer(list, view);
-      list->drawIndexedInstanced(d.count, 1, first_index, d.base_vertex - int32_t(snap_first), 0);
+      list->drawIndexedInstanced(d.count, 1, draw_start, d.base_vertex - int32_t(snap_first), 0);
     } else {
       list->drawInstanced(d.count, 1, d.start - snap_first, 0);
     }
@@ -5685,7 +5723,6 @@ struct Backend::Impl {
                               RenderBufferFlag::DEVICE_ADDRESSABLE));
       writeback_gpu = writeback_buffer->getDeviceAddress();
     }
-    resolve_stamps[address].written_back = true;
     if (defer_writebacks || (fetch_resolves && use_fetch_resolves)) {
       // Written at the end of the frame (FlushWritebacks) instead of a compute dispatch here: each
       // was a compute encoder between two render passes (~25 a frame, ~1.8 ms of GPU gaps on the
@@ -5714,6 +5751,9 @@ struct Backend::Impl {
     else
       WriteGuestLayout(list, r, g, writeback_buffer.get(), writeback_gpu + offset);
     writebacks.push_back({address, offset, g.size, map_r8});
+    auto& stamp = resolve_stamps[address];
+    stamp.written_back = true;  // not checked until the copy landed (FrameComplete restamps it)
+    stamp.pending_copies++;
   }
   struct PendingWriteback {
     ResolvedTexture* r;
@@ -6646,6 +6686,20 @@ void Backend::FrameComplete(uint32_t slot) {
           std::memcpy(guest, data + w.offset, w.size);
         }
         write_watch::Touch(w.address, w.size);  // a physical-view write: no fault to see it
+        // The guest bytes are the resolve now: stamp them, so a later CPU overwrite (streaming
+        // reuses this memory for a texture) forgets the resolve. Written-back resolves were never
+        // checked again: a character headshot (128x128) kept being drawn on road decals and hair
+        // streamed into its memory later (#24, #89, #137).
+        if (REXCVAR_GET(gtav_native_restamp_writebacks)) {
+          auto st = impl_->resolve_stamps.find(w.address);
+          if (st != impl_->resolve_stamps.end() && st->second.pending_copies) {
+            // Only the bytes written here: the neighbours of a 1x1 resolve are the CPU's.
+            st->second.size = uint32_t(std::min<uint64_t>(st->second.size, w.size));
+            st->second.hash = Impl::SampleGuest(w.address, st->second.size);
+            st->second.checked_frame = impl_->frame;
+            st->second.written_back = --st->second.pending_copies > 0;
+          }
+        }
       }
     p.writeback_buffer->unmap();
     p.writebacks.clear();

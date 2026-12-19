@@ -92,8 +92,8 @@ REXCVAR_DEFINE_INT32(gtav_native_fence_lag, 0, "GTAV",
 REXCVAR_DEFINE_BOOL(gtav_native_fence_wait, GTAV_FENCE_WAIT_DEFAULT, "GTAV",
                     "The command processor waits at a GPU fence until the renderer recorded the draws before "
                     "it (textures too) when their frame is complete, instead of copying their vertex data");
-// Short timeouts let the game recycle buffers during slow iOS recording or MoltenVK slot waits.
-#if defined(__APPLE__)
+// Short timeouts let the game recycle buffers during slow iOS recording.
+#if TARGET_OS_IPHONE
 #define GTAV_FENCE_WAIT_MS_DEFAULT 1000
 #else
 #define GTAV_FENCE_WAIT_MS_DEFAULT 100
@@ -656,11 +656,10 @@ static void SnapshotDrawData(DrawCommand& d, ByteArena& arena, uint32_t streams)
     ip = arena.data() + d.snap_index;
     first = int64_t{1} << 32;
     last = 0;
-    const bool strip = d.primitive == 3 || d.primitive == 6;  // line strip or triangle strip
     const uint32_t restart = d.index32 ? 0xFFFFFFFFu : 0xFFFFu;
     for (uint32_t i = 0; i < d.count; i++) {
       const uint32_t index = isz == 4 ? be32(ip + 4 * i) : uint32_t(ip[2 * i] << 8 | ip[2 * i + 1]);
-      if (strip && index == restart) continue;
+      if (index == restart) continue;
       first = std::min(first, int64_t(index));
       last = std::max(last, int64_t(index) + 1);
     }
@@ -1091,21 +1090,6 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
       auto& stream = d.streams[s];
       stream.offset = g_bound.streams[s][1];
       stream.stride = g_bound.streams[s][2];
-      // SetStreamSource writes the offset-adjusted address and remaining size into the GPU
-      // fetch shadow. The resource header describes the current allocation, which can differ
-      // from the allocation latched by the device at bind time.
-      const uint8_t* fetch = dev + d3d::kDevStream0Fetch - 8 * s;
-      const uint32_t address_word = be32(fetch), size_word = be32(fetch + 4);
-      const uint32_t address = address_word & ~3u;
-      const uint32_t bytes = ((size_word >> 2) & 0x00FFFFFF) * 4;
-      if ((address_word & 3u) == 3 && address >= stream.offset && address < kGuestPhysicalBytes &&
-          bytes && bytes <= kGuestPhysicalBytes - address) {
-        stream.address = address - stream.offset;
-        stream.size = bytes + stream.offset;
-        stream.endian = size_word & 3;
-        continue;
-      }
-
       const uint8_t* v = Guest(vb);
       // Vertex buffer: its fetch constant (address | type 3, endian | size in dwords).
       stream.address = GuestPhysical(be32(v + kResourceHeader) & 0xFFFFFFFC);
