@@ -258,7 +258,7 @@ REXCVAR_DEFINE_INT32(gtav_native_metalfx_aa, GTAV_METALFX_AA_DEFAULT, "GTAV",
                      "scaler instead (anti-aliased by CMAA2 first, gtav_native_cmaa2); 8: CMAA2 alone at 100% "
                      "(the screen's MetalFX upscale of the finished frame still applies); 9: the Xbox's 720p "
                      "upscaled to the render scale; 10-11: as 1 and 9 with Snapdragon GSR 2 (cheaper); 12-14: GSR 2 "
-                     "at 2-4's sizes; 15: the spatial scaler from the Xbox's 720p");
+                     "at 2-4's sizes; 15: spatial from 720p; 16-19: FSR 2.2.1 Quality through Ultra Performance");
 REXCVAR_DEFINE_INT32(gtav_native_fsr_sharpness, 50, "GTAV",
                      "AMD FSR 1.0 RCAS sharpness from 0 (off) to 100 (maximum)");
 REXCVAR_DEFINE_BOOL(gtav_native_tv_look, false, "GTAV",
@@ -271,8 +271,9 @@ REXCVAR_DEFINE_DOUBLE(gtav_native_hdr_peak, 6.0, "GTAV",
                       "Auto HDR: the brightest highlight, in multiples of SDR white (also capped by what the "
                       "screen can show at its current brightness)");
 REXCVAR_DEFINE_BOOL(gtav_native_cmaa2, true, "GTAV",
-                    "Metal: CMAA2 anti-aliasing of the scene before the MetalFX spatial upscaler "
-                    "(gtav_native_metalfx_aa 5-7), which keeps jagged edges as they are. Live");
+                    "Metal: CMAA2 before MetalFX Spatial. Live");
+REXCVAR_DEFINE_BOOL(gtav_native_fsr2_cmaa2, false, "GTAV",
+                    "Optional spatial edge filter after FSR 2 temporal reconstruction. Live");
 REXCVAR_DEFINE_BOOL(gtav_native_metalfx_framegen, false, "GTAV",
                     "Metal (macOS/iOS 26): MetalFX frame generation, a frame interpolated between each two of "
                     "the game's (30 fps shown as 60), the HUD and menus laid over it unmoved. Needs MetalFX "
@@ -3026,6 +3027,7 @@ struct Backend::Impl {
     uint32_t width = 0, height = 0, output_width = 0;
     std::unique_ptr<RenderTexture> motion, depth, output;
     uint32_t motion_descriptor = 0;  // (frame dumps)
+    uint32_t output_descriptor = 0;  // CMAA2 after FSR 2
     // The frame's first full-size depth resolve of the scene (after the G-buffer, before the
     // lighting rewrites the stencil): its packed copy has the G-buffer's stencil in blue.
     uint32_t gbuffer_stencil = 0;
@@ -3041,6 +3043,8 @@ struct Backend::Impl {
     bool ran = false, reset = false;
     bool spatial = false;
     // Presets 10-14: Snapdragon GSR 2 (native_gsr2.hlsl) in place of MetalFX's temporal scaler.
+    bool fsr2 = false;
+    int phases = 8;
     bool gsr2 = false;
     std::unique_ptr<RenderPipelineLayout> gsr_layout;
     std::unique_ptr<RenderShader> gsr_convert_ps, gsr_upscale_ps;
@@ -3130,9 +3134,10 @@ struct Backend::Impl {
   enum { kCmaa2Edges, kCmaa2Args, kCmaa2Process, kCmaa2Apply };
 
   // The anti-aliased copy of the scene's first w x h texels, or null (the scene is used as it is).
-  RenderTexture* RunCmaa2(RenderCommandList* list, RenderTarget* scene, uint32_t w, uint32_t h) {
+  RenderTexture* RunCmaa2(RenderCommandList* list, RenderTexture* input, uint32_t descriptor,
+                          RenderFormat format, uint32_t w, uint32_t h) {
     auto& c = cmaa2;
-    if (c.failed || !scene->descriptor) return nullptr;
+    if (c.failed || descriptor < kFirstTextureDescriptor) return nullptr;
     if (!c.layout) {
       RenderDescriptorSetBuilder textures, rw;
       textures.begin();
@@ -3167,14 +3172,15 @@ struct Backend::Impl {
         if (c.set && c.layout && c.cs[i]) c.pipeline[i] = device->createComputePipeline(cp);
         if (!c.pipeline[i]) {
           c.failed = true;
-          REXLOG_WARN("[metal] CMAA2: {} could not be created; the spatial upscaler runs without it", stages[i].entry);
+          REXLOG_WARN("[metal] CMAA2: {} could not be created; continuing without edge filtering", stages[i].entry);
           return nullptr;
         }
       }
     }
-    if (c.width != w || c.height != h || c.format != scene->format) {
-      RenderTextureDesc desc = RenderTextureDesc::ColorTarget(w, h, scene->format);
+    if (c.width != w || c.height != h || c.format != format) {
+      RenderTextureDesc desc = RenderTextureDesc::ColorTarget(w, h, format);
       desc.flags |= RenderTextureFlag::UNORDERED_ACCESS;
+      if (c.color) layouts.erase(c.color.get());
       c.color = device->createTexture(desc);
       // Intel's sizes (vaCMAA2DX11.cpp): candidates w*h/4, blend items w*h/2, quads w*h/6.
       const uint32_t hw = (w + 1) / 2, hh = (h + 1) / 2;
@@ -3195,16 +3201,16 @@ struct Backend::Impl {
       static const float luma = [] { const char* e = std::getenv("GTAV_CMAA2_LUMA"); return e ? float(std::atof(e)) : 1.0f; }();
       const uint32_t push[13] = {0, w, h, edges, heads, cands, loc, item, cand, locs, items, 0, std::bit_cast<uint32_t>(luma)};
       std::memcpy(c.push, push, sizeof(push));
-      c.width = w, c.height = h, c.format = scene->format;
+      c.width = w, c.height = h, c.format = format;
       c.cleared = false;
-      REXLOG_INFO("[metal] CMAA2 before the spatial upscaler: {}x{}, {:.1f} MB of working buffers", w, h, at / 1048576.0);
+      REXLOG_INFO("[metal] CMAA2 scene filter: {}x{}, {:.1f} MB of working buffers", w, h, at / 1048576.0);
     }
-    Transition(list, scene->texture.get(), RenderTextureLayout::COPY_SOURCE);
+    Transition(list, input, RenderTextureLayout::COPY_SOURCE);
     Transition(list, c.color.get(), RenderTextureLayout::COPY_DEST);
     RenderBox box(0, 0, int32_t(w), int32_t(h));
     list->copyTextureRegion(RenderTextureCopyLocation::Subresource(c.color.get()),
-                            RenderTextureCopyLocation::Subresource(scene->texture.get()), 0, 0, 0, &box);
-    Transition(list, scene->texture.get(), RenderTextureLayout::SHADER_READ);
+                            RenderTextureCopyLocation::Subresource(input), 0, 0, 0, &box);
+    Transition(list, input, RenderTextureLayout::SHADER_READ);
     Transition(list, c.color.get(), RenderTextureLayout::GENERAL);
     pass_end = "cmaa2";
     list->setFramebuffer(nullptr);
@@ -3213,7 +3219,7 @@ struct Backend::Impl {
     list->setComputePipelineLayout(c.layout.get());
     list->setComputeDescriptorSet(texture_set.get(), 0);
     list->setComputeDescriptorSet(c.set.get(), 1);
-    c.push[0] = scene->descriptor;
+    c.push[0] = descriptor;
     auto pass = [&](int stage, uint32_t mode, uint32_t gx, uint32_t gy) {
       c.push[11] = mode;
       list->setPipeline(c.pipeline[stage].get());
@@ -3397,7 +3403,11 @@ struct Backend::Impl {
       }
       RenderTextureDesc out = RenderTextureDesc::ColorTarget(ow, oh, scene->format);
       out.flags |= RenderTextureFlag::UNORDERED_ACCESS;
+      if (taa.output) layouts.erase(taa.output.get());
       taa.output = device->createTexture(out);
+      if (!taa.output_descriptor) taa.output_descriptor = AllocDescriptor();
+      if (taa.output_descriptor >= kFirstTextureDescriptor)
+        texture_set->setTexture(taa.output_descriptor, taa.output.get(), RenderTextureLayout::SHADER_READ);
       taa.width = w, taa.height = h, taa.output_width = ow, taa.output_format = scene->format;
       taa.previous = false;
     }
@@ -3429,7 +3439,7 @@ struct Backend::Impl {
     } else if (taa.spatial) {
       RenderTexture* src = scene->texture.get();
       if (REXCVAR_GET(gtav_native_cmaa2))
-        if (RenderTexture* aa = RunCmaa2(list, scene, w, h)) src = aa;
+        if (RenderTexture* aa = RunCmaa2(list, scene->texture.get(), scene->descriptor, scene->format, w, h)) src = aa;
       if (w == ow && h == oh) {  // 8: nothing to upscale here
         Transition(list, src, RenderTextureLayout::COPY_SOURCE);
         Transition(list, taa.output.get(), RenderTextureLayout::COPY_DEST);
@@ -3500,6 +3510,18 @@ struct Backend::Impl {
       RenderBox sbox(0, 0, int32_t(w), int32_t(h));
       list->copyTextureRegion(RenderTextureCopyLocation::Subresource(taa.output.get()),
                               RenderTextureCopyLocation::Subresource(scene->texture.get()), 0, 0, 0, &sbox);
+    } else if (taa.fsr2) {
+      if (!metalfx::Fsr2Scale(list, in, taa.near_plane, taa.far_plane, taa.fov, taa.phases)) {
+        taa.failed = true;
+        REXLOG_WARN("[fsr2] Temporal reconstruction failed, disabling until preset changes");
+        return scene;
+      }
+      // Filter the reconstructed HDR scene only. Keep the temporal history,
+      // motion vectors and HUD independent of this optional spatial pass.
+      if (REXCVAR_GET(gtav_native_fsr2_cmaa2)) {
+        if (auto* aa = RunCmaa2(list, result, taa.output_descriptor, taa.output_format, ow, oh))
+          result = aa;
+      }
     } else if (!metalfx::TemporalScale(list, in)) {
       taa.failed = true;
       REXLOG_WARN("[metal] MetalFX anti-aliasing is not available on this device; off");
@@ -3525,7 +3547,7 @@ struct Backend::Impl {
     if (dumping) DumpTarget(list, out, 0x77);  // the anti-aliased scene as the resolve reads it
     if (taa.logged++ == 0)
       REXLOG_INFO("[metal] {} {}x{} -> {}x{} (camera {}, depth descriptor {})",
-                  taa.spatial ? "MetalFX spatial upscaling of the scene" : taa.gsr2 ? "Snapdragon GSR 2" : "MetalFX anti-aliasing",
+                  taa.fsr2 ? "AMD FSR 2.2.1" : taa.spatial ? "MetalFX spatial upscaling of the scene" : taa.gsr2 ? "Snapdragon GSR 2" : "MetalFX anti-aliasing",
                   w, h, ow, oh,
                   taa.camera ? "found" : "missing", depth->descriptor);
     taa.ran = !taa.spatial && !taa.gsr2;  // (frame generation needs the motion pass)
@@ -3655,6 +3677,7 @@ struct Backend::Impl {
     in.input_width = taa.width, in.input_height = taa.height;
     in.jitter_x = taa.jitter[0] * taa.scene_scale;
     in.jitter_y = taa.jitter[1] * taa.scene_scale;
+    in.share_scaler = !taa.fsr2;
     in.delta_time = delta_time;
     in.near_plane = taa.near_plane, in.far_plane = taa.far_plane;
     in.fov_degrees = taa.fov, in.aspect = taa.aspect;
@@ -9222,18 +9245,22 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   // 9: Xbox base, the scene at the Xbox's 1280x720 and MetalFX's temporal scaler up to the render
   // scale (1.5: 1920x1080), whatever it is.
   // 10-11: as 1 and 9 with Snapdragon GSR 2 instead of MetalFX's temporal scaler (cheaper: phones);
-  // 12-14: GSR 2 at 2-4's sizes. 15: the spatial scaler from the Xbox's 720p (as 9).
+  // 12-14: GSR 2 at 2-4's sizes. 15: spatial from 720p; 16-19: FSR 2.2.1 Quality through Ultra Performance.
   // (0 in kTaaScale: the Xbox's 720p.)
-  static constexpr float kTaaScale[16] = {1.0f, 1.0f, 0.8f, 0.6f, 0.5f, 0.8f, 0.6f, 0.5f,
-                                          1.0f, 0.0f, 1.0f, 0.0f, 0.8f, 0.6f, 0.5f, 0.0f};
-  const int32_t taa_preset = std::clamp(REXCVAR_GET(gtav_native_metalfx_aa), 0, 15);
+  static constexpr float kTaaScale[20] = {1.0f, 1.0f, 0.8f, 0.6f, 0.5f, 0.8f, 0.6f, 0.5f,
+                                          1.0f, 0.0f, 1.0f, 0.0f, 0.8f, 0.6f, 0.5f, 0.0f,
+                                          1.f/1.5f, 1.f/1.7f, 0.5f, 1.f/3.f};
+  const int32_t taa_preset = std::clamp(REXCVAR_GET(gtav_native_metalfx_aa), 0, 19);
   if (s.taa.preset != taa_preset) {
     s.taa.preset = taa_preset;
+    s.taa.failed = false;
+    s.taa.logged = 0;
     s.taa.previous = false;
     s.fg.previous_slot = Backend::kFramesInFlight;
   }
   s.taa.active = g_metal && taa_preset > 0 && !s.taa.failed;
   s.taa.spatial = (taa_preset >= 5 && taa_preset <= 8) || taa_preset == 15;
+  s.taa.fsr2 = taa_preset >= 16;
   s.taa.gsr2 = taa_preset >= 10 && taa_preset <= 14;
   // In sixteenths: every 16-pixel boundary of the Xbox's 1280x720 stays on a whole pixel (the
   // predicated-tiling split at row 384, the sun lighting's 16x16 tiles). At 0.6 the split fell at
@@ -9246,9 +9273,15 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   s.taa.has_view_inverse = false;
   s.taa.resolve_command = ~size_t(0);
   if (s.taa.active) {
-    const uint32_t phase = uint32_t(s.frame % 8) + 1;
+    const float ratio = s.rs / s.taa.scene_scale;
+    s.taa.phases = s.taa.fsr2 ? std::max(1, int(8 * ratio * ratio)) : 8;
+    const uint32_t phase = uint32_t(s.frame % s.taa.phases) + 1;
     s.taa.jitter[0] = s.taa.spatial ? 0.0f : Impl::Halton(phase, 2) - 0.5f;
     s.taa.jitter[1] = s.taa.spatial ? 0.0f : Impl::Halton(phase, 3) - 0.5f;
+    if (s.taa.fsr2) {
+      // The projection uses guest pixels. AMD expects a subpixel offset in render pixels.
+      for (float& offset : s.taa.jitter) offset /= s.taa.scene_scale;
+    }
     for (size_t ci = 0; ci < f.commands.size(); ci++) {
       if (f.commands[ci].kind != CommandKind::kResolve) continue;
       const auto& rc = f.resolves[f.commands[ci].index];
@@ -9806,7 +9839,8 @@ std::string Backend::CaptureReport() {
   }
   out += fmt::format("render scale {:.3f}, scene scale {:.3f}, front {}x{} format {}, MetalFX spatial output {}x{}\n",
                      s.rs, s.taa.scene_scale, s.front_w, s.front_h, uint32_t(s.front_format), s.upscale_w, s.upscale_h);
-  out += fmt::format("MetalFX: {} (scene {}x{} -> {}), history reset {}, frame generation {}\n",
+  out += fmt::format("{}: {} (scene {}x{} -> {}), history reset {}, frame generation {}\n",
+                     s.taa.fsr2 ? "AMD FSR 2.2.1" : s.taa.gsr2 ? "GSR 2" : "MetalFX",
                      !s.taa.active ? "off" : s.taa.spatial ? "spatial" : "temporal", s.taa.width, s.taa.height,
                      s.taa.output_width, s.taa.reset, s.fg.captured ? "HUD-less copy taken" : "off");
   out += fmt::format("tile split row {}\n", s.tile_split);

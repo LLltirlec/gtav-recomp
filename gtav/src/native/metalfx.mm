@@ -154,25 +154,30 @@ bool TemporalScale(plume::RenderCommandList* list, const TemporalInputs& in) {
   return true;
 }
 
-bool FrameInterpolationAvailable() {
+// @available specifies a minimum. Later releases use the same device capability check.
+const char* FrameInterpolationIssue() {
 #ifdef GTAV_HAS_METALFX_FRAME_INTERPOLATION
-  if (@available(macOS 26.0, iOS 26.0, macOS 27.0, iOS 27.0, *)) {
+  if (@available(macOS 26.0, iOS 26.0, *)) {
     static const bool available = [] {
       id<MTLDevice> device = MTLCreateSystemDefaultDevice();
       return device != nil && [MTLFXFrameInterpolatorDescriptor supportsDevice:device];
     }();
-    return available;
+    return available ? nullptr : "MetalFX interpolation is unsupported on this GPU.";
   }
+  return "MetalFX interpolation requires macOS or iOS 26 or newer.";
+#else
+  return "This build needs the macOS or iOS 26 SDK or newer for interpolation.";
 #endif
-  return false;
 }
+
+bool FrameInterpolationAvailable() { return FrameInterpolationIssue() == nullptr; }
 
 bool Interpolate(plume::RenderCommandList* list, const InterpolateInputs& in) {
 #ifdef GTAV_HAS_METALFX_FRAME_INTERPOLATION
   std::lock_guard lock(g_mutex);
   auto& t = g_interpolator;
   if (t.unsupported) return false;
-  if (@available(macOS 26.0, iOS 26.0, macOS 27.0, iOS 27.0, *)) {
+  if (@available(macOS 26.0, iOS 26.0, *)) {
     id<MTLTexture> color = (__bridge id<MTLTexture>)in.color->getNativeHandle();
     id<MTLTexture> prev = (__bridge id<MTLTexture>)in.prev_color->getNativeHandle();
     id<MTLTexture> ui = (__bridge id<MTLTexture>)in.ui->getNativeHandle();

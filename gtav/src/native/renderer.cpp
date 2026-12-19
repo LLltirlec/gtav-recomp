@@ -2141,7 +2141,10 @@ class Renderer {
                                          backend_.SlowReport().empty() ? "" : "; slow: ", backend_.SlowReport());
       }
       if (backend_ok_ && REXCVAR_GET(gtav_native_flicker_catch)) flick_notes_[slot] = backend_.LastNotes();
-      FlickerCapture(slot, frame.index, front_descriptor, w, h);
+      // Optional paired diagnostics: alternate actual and interpolated frames during a recording.
+      static const bool alternate = std::getenv("GTAV_RECORD_INTERPOLATION") != nullptr;
+      const bool generated = alternate && record_left_ && (frame.index & 1) && generated_descriptor_;
+      FlickerCapture(slot, frame.index, generated ? generated_descriptor_ : front_descriptor, w, h);
     }
     if (key_replay_.exchange(false)) WriteReplay(frame.index);
 #if defined(__ANDROID__) || defined(__APPLE__)

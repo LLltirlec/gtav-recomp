@@ -20,6 +20,19 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Select a MetalFX frame interpolation SDK
+        shell: bash
+        run: |
+          for developer in "$(xcode-select -p)" /Applications/Xcode*.app/Contents/Developer; do
+            sdk=$(DEVELOPER_DIR="$developer" xcrun --sdk macosx --show-sdk-version 2>/dev/null) || continue
+            if [[ ${sdk%%.*} -ge 26 ]]; then
+              echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"
+              echo "Using macOS SDK $sdk"
+              exit 0
+            fi
+          done
+          echo "::warning::Using the default SDK without MetalFX frame generation"
+
       - name: Check out and patch dependencies
         shell: bash
         run: |

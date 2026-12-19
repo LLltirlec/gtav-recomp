@@ -144,9 +144,29 @@ RCAS sharpens the result. Set **FSR sharpness** to 0 to disable sharpening.
 When the source exceeds the visible resolution on either axis the renderer uses its
 normal blit. The filter alone does not lower the game's rendering resolution.
 
+For **AMD FSR 2.2.1**, select **Renderer → Metal**, restart and choose it under
+**F1 → Scene upscaling**. Select Quality, Balanced, Performance or Ultra Performance
+(`gtav_native_metalfx_aa` values 16–19). The scene is reconstructed to the render
+resolution before post-processing and HUD drawing. The renderer rounds internal
+scales to sixteenths to keep the guest's tile boundaries aligned. Display scaling
+is a separate step. The FSR 1 sharpness slider only affects that step.
+The FSR 2 accumulation shader adapts the Lanczos footprint and temporal weight
+on stable diagonal edges using the existing neighborhood samples. The separate
+**CMAA2 anti-aliasing** pass is optional and off by default for FSR 2
+(`gtav_native_fsr2_cmaa2`). MetalFX Spatial keeps its own CMAA2 setting.
+
+This experimental Metal port uses [AMD's 2.2.1 shaders](https://github.com/GPUOpen-Effects/FidelityFX-FSR2/tree/1680d1edd5c034f88ebbbb793d8b88f8842cf804)
+with reversed depth, low-resolution motion, fixed exposure and a dedicated
+shading-change luminance pass. A motion-compensated depth and luminance comparison generates a reactive mask
+for changing silhouettes. Translucency and skeletal animation can still leave trails. The generated Metal
+sources and license live in `gtav/src/native/shaders/fsr2`. To regenerate them,
+link `tools/metal/fsr2_msl.cpp` against SPIRV-Cross (msl, glsl, core) and run
+`python3 tools/metal/fsr2.py <FSR2-checkout> <dxc> <fsr2_msl>`.
+
 For MetalFX, select **Renderer → Metal** and restart. Choose **Scene upscaling →
-MetalFX Temporal** or **MetalFX Spatial** and a quality level. Temporal enables
-**Frame generation** on supported devices running macOS 26 or newer. Interpolation
+MetalFX Temporal** or **MetalFX Spatial** and a quality level. Temporal and FSR 2 support
+**Frame generation** on compatible devices running macOS 26 or newer (build with SDK 26+).
+Enabling interpolation from a spatial mode switches to MetalFX Temporal. Interpolation
 can add latency and skips frames during camera cuts. Display scaling remains independent.
 Vulkan stays the default and frame generation starts off.
 

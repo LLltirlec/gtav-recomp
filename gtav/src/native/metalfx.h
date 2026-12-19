@@ -53,12 +53,16 @@ bool SupportsBC();
 bool SpatialUpscale(plume::RenderCommandList* list, plume::RenderTexture* src, uint32_t src_width,
                     uint32_t src_height, plume::RenderTexture* dst, bool hdr_scene = false);
 
+bool Fsr2Scale(plume::RenderCommandList*, const TemporalInputs&, float, float, float, int);
 bool TemporalScale(plume::RenderCommandList* list, const TemporalInputs& in);
+const char* FrameInterpolationIssue();
 bool FrameInterpolationAvailable();
 bool Interpolate(plume::RenderCommandList* list, const InterpolateInputs& in);
 #else
 inline bool SupportsBC() { return false; }
+inline bool Fsr2Scale(plume::RenderCommandList*, const TemporalInputs&, float, float, float, int) { return false; }
 inline bool TemporalScale(plume::RenderCommandList*, const TemporalInputs&) { return false; }
+inline const char* FrameInterpolationIssue() { return "Requires Metal."; }
 inline bool FrameInterpolationAvailable() { return false; }
 inline bool Interpolate(plume::RenderCommandList*, const InterpolateInputs&) { return false; }
 inline bool SpatialUpscale(plume::RenderCommandList*, plume::RenderTexture*, uint32_t, uint32_t,
