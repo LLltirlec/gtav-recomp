@@ -172,7 +172,7 @@ bool Interpolate(plume::RenderCommandList* list, const InterpolateInputs& in) {
   std::lock_guard lock(g_mutex);
   auto& t = g_interpolator;
   if (t.unsupported) return false;
-  if (@available(macOS 26.0, iOS 26.0, *)) {
+  if (@available(macOS 26.0, iOS 26.0, macOS 27.0, iOS 27.0, *)) {
     id<MTLTexture> color = (__bridge id<MTLTexture>)in.color->getNativeHandle();
     id<MTLTexture> prev = (__bridge id<MTLTexture>)in.prev_color->getNativeHandle();
     id<MTLTexture> ui = (__bridge id<MTLTexture>)in.ui->getNativeHandle();
