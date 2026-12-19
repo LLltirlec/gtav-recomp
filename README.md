@@ -136,6 +136,27 @@ start it from Steam (desktop or Game Mode) and pick the *Gamepad* controller lay
 Later: opening `GTAV.app` starts the game. Hold **Option** while opening it to get the setup window
 with **Build for iPhone** / **Build for Android**. F1 in game opens the settings menu.
 
+### Apple Silicon display scaling
+
+In **F1 → Display scaling**, choose **AMD FSR 1.0** for the finished picture on Vulkan
+or Metal. EASU scales the SDR frame to the visible window before the native menu.
+RCAS sharpens the result. Set **FSR sharpness** to 0 to disable sharpening.
+When the source exceeds the visible resolution on either axis the renderer uses its
+normal blit. The filter alone does not lower the game's rendering resolution.
+
+For MetalFX, select **Renderer → Metal** and restart. Choose **Scene upscaling →
+MetalFX Temporal** or **MetalFX Spatial** and a quality level. Temporal enables
+**Frame generation** on supported devices running macOS 26 or newer. Interpolation
+can add latency and skips frames during camera cuts. Display scaling remains independent.
+Vulkan stays the default and frame generation starts off.
+
+For source builds, use Plume `7b112a685a30fab8534a4d249995514cd9143dab` with its
+submodules and apply `plume-gtav.patch` to a clean checkout. Set `GTAV_PLUME_DIR`
+to its path if outside `thirdparty/plume` or `thirdparty/plume-metal`. CMake fetches
+SPIRV-Cross tag `vulkan-sdk-1.4.335.0` unless `GTAV_SPIRV_CROSS_DIR` is set.
+The [AMD FSR 1.0 headers](https://github.com/GPUOpen-Effects/FidelityFX-FSR/tree/a21ffb8f6c13233ba336352bdff293894c706575)
+and their license are in `gtav/src/native/shaders/fsr1`.
+
 ## iPhone
 
 Needs an **iPhone 12 or newer** (A14 chip or later) on **iOS 17+**, about **17 GB** free, and a

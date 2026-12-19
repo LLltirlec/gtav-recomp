@@ -32,7 +32,7 @@ jobs:
 
           mkdir -p thirdparty
           checkout_dependency rexglue/rexglue-sdk f5337cd rexglue-sdk
-          checkout_dependency renderbag/plume 0ce184b thirdparty/plume
+          checkout_dependency renderbag/plume 7b112a685a30fab8534a4d249995514cd9143dab thirdparty/plume
           checkout_dependency hedge-dev/XenosRecomp 990d03b thirdparty/XenosRecomp
 
           git -C rexglue-sdk apply "$GITHUB_WORKSPACE/rexglue-sdk-gtav-linux.patch"

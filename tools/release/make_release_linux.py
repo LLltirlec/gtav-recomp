@@ -71,6 +71,7 @@ FILES = [
 ]
 
 LICENSES = [
+    (REPO / "gtav/src/native/shaders/fsr1/license.txt", "third_party/AMD-FSR.txt"),
     (REPO / "tools/release/licenses/Lua.txt", "third_party/Lua.txt"),
     (REPO / "LICENSE", "gtav-recomp-GPL-3.0.txt"),
     (SDK / "LICENSE", "ReXGlue-SDK.txt"),

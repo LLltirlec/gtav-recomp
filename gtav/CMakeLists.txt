@@ -85,7 +85,9 @@ set(GTAV_SOURCES
     src/native/deferred_list.cpp
     src/native/textures.cpp
     src/native/write_watch.cpp
+    src/native/draw_guard.cpp
     src/native/shader_compiler.cpp
+    src/native/metal_shaders.cpp
     src/native/touch_controls.cpp
     src/script/natives.cpp
     src/script/lua_host.cpp
@@ -272,7 +274,13 @@ if(NOT WIN32)
     find_package(SDL3 REQUIRED CONFIG COMPONENTS Headers)
     set(PLUME_SDL3_VULKAN_ENABLED ON CACHE BOOL "" FORCE)
 endif()
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/plume ${CMAKE_BINARY_DIR}/plume EXCLUDE_FROM_ALL)
+# Keep an older Vulkan-only checkout usable by other branches.
+set(_plume_default "${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/plume")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/plume-metal/CMakeLists.txt")
+    set(_plume_default "${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/plume-metal")
+endif()
+set(GTAV_PLUME_DIR "${_plume_default}" CACHE PATH "Plume 7b112a6 with plume-gtav.patch")
+add_subdirectory(${GTAV_PLUME_DIR} ${CMAKE_BINARY_DIR}/plume EXCLUDE_FROM_ALL)
 set_target_properties(plume PROPERTIES POSITION_INDEPENDENT_CODE ON)
 option(GTAV_NATIVE_VALIDATION "Enable the Vulkan validation layer on the native renderer's instance" OFF)
 if(GTAV_NATIVE_VALIDATION)
@@ -304,6 +312,53 @@ if(NOT MSVC)
     target_compile_options(gtav_lua PRIVATE -w)
 endif()
 target_link_libraries(gtav PRIVATE gtav_lua)
+# Apple: the native renderer can run on Plume's Metal backend (--gtav_native_api=metal). Its
+# shaders are the SPIR-V ones translated to MSL by SPIRV-Cross when they load (metal_shaders.cpp).
+# GTAV_SPIRV_CROSS_DIR: a local SPIRV-Cross checkout; otherwise the tag Plume uses is fetched.
+if(APPLE)
+    set(GTAV_SPIRV_CROSS_DIR "" CACHE PATH "SPIRV-Cross source tree (empty: fetch it)")
+    set(SPIRV_CROSS_STATIC ON CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_SHARED OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_CLI OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_GLSL ON CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_MSL ON CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_HLSL OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_CPP OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_REFLECT OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_UTIL OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_C_API OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_SKIP_INSTALL ON CACHE BOOL "" FORCE)
+    if(GTAV_SPIRV_CROSS_DIR)
+        add_subdirectory(${GTAV_SPIRV_CROSS_DIR} ${CMAKE_BINARY_DIR}/spirv-cross EXCLUDE_FROM_ALL)
+    else()
+        include(FetchContent)
+        FetchContent_Declare(spirv_cross GIT_REPOSITORY https://github.com/KhronosGroup/SPIRV-Cross.git
+                             GIT_TAG vulkan-sdk-1.4.335.0 GIT_SHALLOW TRUE)
+        FetchContent_MakeAvailable(spirv_cross)
+    endif()
+    foreach(t spirv-cross-core spirv-cross-glsl spirv-cross-msl)
+        set_target_properties(${t} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    endforeach()
+    target_link_libraries(gtav PRIVATE spirv-cross-msl spirv-cross-glsl spirv-cross-core)
+    # MetalFX (metalfx.mm), Objective-C++ against the SDK's own headers.
+    enable_language(OBJCXX)
+    target_sources(gtav PRIVATE src/native/metalfx.mm src/native/display_hdr.mm)
+    set_source_files_properties(src/native/metalfx.mm src/native/display_hdr.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(gtav PRIVATE "-framework Metal" "-framework MetalFX" "-framework Foundation"
+                          "-framework QuartzCore")
+    # gtav_msl / gtav_msl_ios (macOS builds): the same translation on the command line, for the
+    # precompiled metallibs (tools/metal/make_metallibs.sh).
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        foreach(tool gtav_msl gtav_msl_ios)
+            add_executable(${tool} EXCLUDE_FROM_ALL ../tools/metal/gtav_msl.cpp src/native/metal_shaders.cpp)
+            target_compile_definitions(${tool} PRIVATE GTAV_MSL_TOOL)
+            target_include_directories(${tool} PRIVATE ${GTAV_PLUME_DIR})
+            target_link_libraries(${tool} PRIVATE spirv-cross-msl spirv-cross-glsl spirv-cross-core)
+        endforeach()
+        target_compile_definitions(gtav_msl_ios PRIVATE GTAV_MSL_IOS)
+    endif()
+endif()
 
 # The texture decoder uses the SDK's Xenos texture helpers (TextureInfo, tiling), which live in
 # the xenos GPU plugin library.
@@ -339,6 +394,9 @@ set(GTAV_BLIT_HLSL ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/native_blit.hl
 set(GTAV_RECTLIST_HLSL ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/native_rectlist.hlsl)
 set(GTAV_MEMORY_HLSL ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/native_memory.hlsl)
 set(GTAV_MENU_HLSL ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/native_menu.hlsl)
+set(GTAV_TAA_HLSL ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/native_taa.hlsl)
+set(GTAV_GSR2_HLSL ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/native_gsr2.hlsl)
+set(GTAV_CMAA2_HLSL ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/native_cmaa2.hlsl)
 # Optional: copy prebuilt headers from GTAV_PREBUILT_NATIVE_SHADERS instead of running dxc.
 set(GTAV_PREBUILT_NATIVE_SHADERS "" CACHE PATH "Directory of prebuilt native shader headers (skips dxc)")
 if(GTAV_PREBUILT_NATIVE_SHADERS)
@@ -352,7 +410,10 @@ add_custom_command(
             -T vs_6_0 -E VSMain -spirv -fspv-target-env=vulkan1.1 -Vn g_native_blit_vs
             -Fh ${GTAV_NATIVE_SHADER_DIR}/native_blit_vs.h ${GTAV_BLIT_HLSL}
     COMMAND ${GTAV_DXC}
-            -T ps_6_0 -E PSMain -spirv -fspv-target-env=vulkan1.1 -Vn g_native_blit_ps
+            -HV 2018 -DGTAV_FSR=1 -T ps_6_0 -E PSEasu -spirv -fspv-target-env=vulkan1.1 -Vn g_native_easu_ps
+            -Fh ${GTAV_NATIVE_SHADER_DIR}/native_easu_ps.h ${GTAV_BLIT_HLSL}
+    COMMAND ${GTAV_DXC}
+            -HV 2018 -DGTAV_FSR=1 -T ps_6_0 -E PSMain -spirv -fspv-target-env=vulkan1.1 -Vn g_native_blit_ps
             -Fh ${GTAV_NATIVE_SHADER_DIR}/native_blit_ps.h ${GTAV_BLIT_HLSL}
     COMMAND ${GTAV_DXC}
             -T ps_6_0 -E PSDepth -spirv -fspv-target-env=vulkan1.1 -Vn g_native_depth_ps
@@ -390,12 +451,41 @@ add_custom_command(
     COMMAND ${GTAV_DXC}
             -T ps_6_0 -E PSDiagFlat -spirv -fspv-target-env=vulkan1.1 -Vn g_native_diag_flat_ps
             -Fh ${GTAV_NATIVE_SHADER_DIR}/native_diag_flat_ps.h ${GTAV_BLIT_HLSL}
+    COMMAND ${GTAV_DXC}
+            -T ps_6_0 -E PSMotion -spirv -fspv-target-env=vulkan1.1 -Vn g_native_taa_motion_ps
+            -Fh ${GTAV_NATIVE_SHADER_DIR}/native_taa_motion_ps.h ${GTAV_TAA_HLSL}
+    COMMAND ${GTAV_DXC}
+            -T ps_6_0 -E PSGsr2Convert -spirv -fspv-target-env=vulkan1.1 -Vn g_native_gsr2_convert_ps
+            -Fh ${GTAV_NATIVE_SHADER_DIR}/native_gsr2_convert_ps.h ${GTAV_GSR2_HLSL}
+    COMMAND ${GTAV_DXC}
+            -T ps_6_0 -E PSGsr2Upscale -spirv -fspv-target-env=vulkan1.1 -Vn g_native_gsr2_upscale_ps
+            -Fh ${GTAV_NATIVE_SHADER_DIR}/native_gsr2_upscale_ps.h ${GTAV_GSR2_HLSL}
+    COMMAND ${GTAV_DXC}
+            -T cs_6_0 -E EdgesColor2x2CS -spirv -fspv-target-env=vulkan1.1 -Vn g_native_cmaa2_edges_cs
+            -Fh ${GTAV_NATIVE_SHADER_DIR}/native_cmaa2_edges_cs.h ${GTAV_CMAA2_HLSL}
+    COMMAND ${GTAV_DXC}
+            -T cs_6_0 -E ComputeDispatchArgsCS -spirv -fspv-target-env=vulkan1.1 -Vn g_native_cmaa2_args_cs
+            -Fh ${GTAV_NATIVE_SHADER_DIR}/native_cmaa2_args_cs.h ${GTAV_CMAA2_HLSL}
+    COMMAND ${GTAV_DXC}
+            -T cs_6_0 -E ProcessCandidatesCS -spirv -fspv-target-env=vulkan1.1 -Vn g_native_cmaa2_process_cs
+            -Fh ${GTAV_NATIVE_SHADER_DIR}/native_cmaa2_process_cs.h ${GTAV_CMAA2_HLSL}
+    COMMAND ${GTAV_DXC}
+            -T cs_6_0 -E DeferredColorApply2x2CS -spirv -fspv-target-env=vulkan1.1 -Vn g_native_cmaa2_apply_cs
+            -Fh ${GTAV_NATIVE_SHADER_DIR}/native_cmaa2_apply_cs.h ${GTAV_CMAA2_HLSL}
     COMMAND ${CMAKE_COMMAND} -E echo "#pragma once" > ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
+    COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_easu_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_digits_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_diag_flat_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_alpha_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_ambient_shrink_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_ambient_fill_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
+    COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_taa_motion_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
+    COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_gsr2_convert_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
+    COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_gsr2_upscale_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
+    COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_cmaa2_edges_cs.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
+    COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_cmaa2_args_cs.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
+    COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_cmaa2_process_cs.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
+    COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_cmaa2_apply_cs.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_resolve_memory_cs.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_rectlist_gs.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_depth_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
@@ -405,7 +495,11 @@ add_custom_command(
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_blit_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_menu_vs.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_menu_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
-    DEPENDS ${GTAV_BLIT_HLSL} ${GTAV_RECTLIST_HLSL} ${GTAV_MEMORY_HLSL} ${GTAV_MENU_HLSL}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/native_fsr.hlsli
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/fsr1/ffx_a.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/fsr1/ffx_fsr1.h
+            ${GTAV_BLIT_HLSL} ${GTAV_RECTLIST_HLSL} ${GTAV_MEMORY_HLSL} ${GTAV_MENU_HLSL} ${GTAV_TAA_HLSL} ${GTAV_GSR2_HLSL}
+            ${GTAV_CMAA2_HLSL} ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/cmaa2.hlsli
     VERBATIM)
 if(ANDROID)
     # No shaderInt64 on Adreno: lower the 64-bit address math of the device-address shaders.
