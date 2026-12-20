@@ -1189,6 +1189,7 @@ class Renderer {
       fences_[i] = device_->createCommandFence();
       // Metal returns a ready drawable synchronously. Only Vulkan needs an acquire semaphore.
       if (!g_metal) acquires_[i] = device_->createCommandSemaphore();
+      else gen_ready_[i] = device_->createCommandSemaphore();
       gpu_times_[i] = device_->createQueryPool(2);
     }
     CreateFramebuffers();
@@ -1766,17 +1767,22 @@ class Renderer {
     }
     uint32_t image = 0;
     bool acquired = false;
+    plume::RenderCommandSemaphore* ready = nullptr;
     // On Metal, requesting the next drawable may block for an entire refresh.
     // Submit AMD's optical flow and interpolation immediately after the scene.
-    // The window blit stays on this queue and is covered by the real frame's fence.
+    // The window shader reads the result indirectly through the texture heap.
+    // Queue order alone lets it sample the previous midpoint before the external
+    // Metal compute encoder finishes writing this one. Signal and wait on the GPU.
     if (descriptor && g_metal && REXCVAR_GET(gtav_native_fsr_framegen)) {
       auto& blit = gen_blits_[slot][pair_[slot]];
       if (!blit) blit = queue_cmd_->createCommandList();
-      if (blit) {
+      if (blit && gen_ready_[slot]) {
+        ready = gen_ready_[slot].get();
         list->end();
-        submitter_.Push([this, list] {
+        submitter_.Push([this, list, ready] {
+          plume::RenderCommandSemaphore* signal = ready;
           const plume::RenderCommandList* l = list;
-          queue_cmd_->executeCommandLists(&l, 1, nullptr, 0, nullptr, 0, nullptr);
+          queue_cmd_->executeCommandLists(&l, 1, nullptr, 0, &signal, 1, nullptr);
         });
         list = blit.get();
         list->begin();
@@ -1788,9 +1794,11 @@ class Renderer {
     }
     if (!acquired) {
       list->end();
-      submitter_.Push([this, list] {
+      // Consume the signal even if the window lost its drawable.
+      submitter_.Push([this, list, ready] {
+        plume::RenderCommandSemaphore* wait = ready;
         const plume::RenderCommandList* l = list;
-        queue_cmd_->executeCommandLists(&l, 1, nullptr, 0, nullptr, 0, nullptr);
+        queue_cmd_->executeCommandLists(&l, 1, wait ? &wait : nullptr, wait ? 1 : 0, nullptr, 0, nullptr);
       });
       return false;
     }
@@ -1802,10 +1810,11 @@ class Renderer {
                    plume::RenderTextureBarrier(target, plume::RenderTextureLayout::PRESENT));
     list->end();
     plume::RenderCommandSemaphore* signal = release_[image].get();
-    submitter_.Push([this, list, signal, image] {
+    submitter_.Push([this, list, ready, signal, image] {
+      plume::RenderCommandSemaphore* wait = ready;
       plume::RenderCommandSemaphore* sg = signal;
       const plume::RenderCommandList* l = list;
-      queue_cmd_->executeCommandLists(&l, 1, nullptr, 0, &sg, 1, nullptr);
+      queue_cmd_->executeCommandLists(&l, 1, wait ? &wait : nullptr, wait ? 1 : 0, &sg, 1, nullptr);
       std::lock_guard lock(present_mutex_);
       Pace(true);
       swapchain_->present(image, &sg, 1);
@@ -2858,6 +2867,7 @@ class Renderer {
   std::unique_ptr<plume::RenderCommandList> present_lists_[Backend::kFramesInFlight][2];  // window copy
   std::unique_ptr<plume::RenderCommandList> gen_lists_[Backend::kFramesInFlight][2];  // generated frame (PresentGenerated)
   std::unique_ptr<plume::RenderCommandList> gen_blits_[Backend::kFramesInFlight][2];
+  std::unique_ptr<plume::RenderCommandSemaphore> gen_ready_[Backend::kFramesInFlight];
   std::chrono::steady_clock::time_point framegen_last_;
   uint32_t generated_descriptor_ = 0;  // this frame's generated frame (PresentGenerated), 0: none
   plume::RenderTexture* generated_texture_ = nullptr;
