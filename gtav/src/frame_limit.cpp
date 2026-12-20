@@ -8,6 +8,9 @@
 // tie it to the display, so uncapped play also wants --vsync=false.
 
 #include "script/script.h"
+#ifdef __APPLE__
+#include "native/renderer.h"
+#endif
 
 #include <rex/cvar.h>
 #include <rex/hook.h>
@@ -211,6 +214,14 @@ REX_HOOK_RAW(sub_827B5878) {
   ApplyPowerThrottling();
   gtav::RadarZoomFrame(base);
   int32_t limit = REXCVAR_GET(gtav_fps_limit);
+#ifdef __APPLE__
+  // Two presents consume one simulation step. Bound the guest's rate to
+  // the display budget, but keep the game's own timebase wait at 30 Hz.
+  // Sleeping after sub_827B5878 adds variation to the camera timestep even
+  // when Metal presents every frame on the correct refresh.
+  const int32_t source = gtav::native::fsr_source_rate.load(std::memory_order_relaxed);
+  if (source > 0) limit = limit > 0 ? std::min(limit, source) : source;
+#endif
   if (REXCVAR_GET(gtav_vehicle_30fps)) {
     // The player's context comes from the game (pc_controls.cpp, also without keyboard/mouse).
     using C = rex::input::mnk::InputContext;

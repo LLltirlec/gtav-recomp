@@ -3072,6 +3072,7 @@ struct Backend::Impl {
     size_t resolve_command = ~size_t(0);  // f.commands index of the scene's last HDR resolve
     float jitter[2] = {};                 // this frame's, in pixels
     bool camera = false, previous = false;
+    uint64_t previous_id = UINT64_MAX, scene_id = UINT64_MAX;
     float vp[16] = {}, previous_vp[16] = {};  // row vectors, as GTA's shaders
     uint32_t width = 0, height = 0, output_width = 0;
     std::unique_ptr<RenderTexture> motion, depth, output;
@@ -3139,15 +3140,17 @@ struct Backend::Impl {
     return r;
   }
   // c = a * b (4x4, row-major)
-  static void MatMul(const float* a, const float* b, float* c) {
+  template <typename A, typename B, typename C>
+  static void MatMul(const A* a, const B* b, C* c) {
     for (int i = 0; i < 4; i++)
       for (int j = 0; j < 4; j++) {
-        float v = 0;
-        for (int k = 0; k < 4; k++) v += a[i * 4 + k] * b[k * 4 + j];
-        c[i * 4 + j] = v;
+        double v = 0;
+        for (int k = 0; k < 4; k++) v += double(a[i * 4 + k]) * b[k * 4 + j];
+        c[i * 4 + j] = C(v);
       }
   }
-  static bool MatInvert(const float* m, float* out) {
+  template <typename T>
+  static bool MatInvert(const float* m, T* out) {
     double a[4][8];
     for (int i = 0; i < 4; i++)
       for (int j = 0; j < 8; j++) a[i][j] = j < 4 ? m[i * 4 + j] : (j - 4 == i ? 1.0 : 0.0);
@@ -3167,7 +3170,7 @@ struct Backend::Impl {
         }
     }
     for (int i = 0; i < 4; i++)
-      for (int j = 0; j < 4; j++) out[i * 4 + j] = float(a[i][j + 4]);
+      for (int j = 0; j < 4; j++) out[i * 4 + j] = T(a[i][j + 4]);
     return true;
   }
   // CMAA2 (Intel's Conservative Morphological Anti-Aliasing, native_cmaa2.hlsl) on the scene before
@@ -3468,8 +3471,11 @@ struct Backend::Impl {
       taa.previous = false;
     }
     // This frame's clip space to the previous frame's: inverse(VP) * VP_previous (row vectors).
-    float reproject[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, inv[16];
-    bool reset = !taa.camera || !taa.previous;
+    float reproject[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    // Keep cancellation of large world translations in double precision.
+    // The guest matrices exclude Halton offsets, applied separately to draws.
+    double inv[16];
+    bool reset = !taa.camera || !taa.previous || taa.previous_id + 1 != guest_frame;
     if (!reset && MatInvert(taa.vp, inv)) MatMul(inv, taa.previous_vp, reproject);
     else reset = true;
     // A cut (the camera jumped): no history.
@@ -3549,6 +3555,7 @@ struct Backend::Impl {
     }
     Transition(list, scene->texture.get(), RenderTextureLayout::SHADER_READ);
     metalfx::TemporalInputs in;
+    in.frame_id = guest_frame;
     in.color = scene->texture.get();
     in.color_width = w, in.color_height = h;
     in.depth = taa.depth.get();
@@ -3622,6 +3629,7 @@ struct Backend::Impl {
                   w, h, ow, oh,
                   taa.camera ? "found" : "missing", depth->descriptor);
     taa.ran = !taa.spatial && !taa.gsr2;  // (frame generation needs the motion pass)
+    taa.scene_id = guest_frame;
     return out;
   }
 
@@ -3652,6 +3660,7 @@ struct Backend::Impl {
   // out (two copies, this frame's and the previous one's). The finished frame is the UI texture:
   // MetalFX tells the HUD (and anything else drawn over the 3D image) apart from the scene by it.
   struct HdrCopy {
+    uint64_t frame_id = UINT64_MAX;
     std::unique_ptr<RenderTexture> texture;
     std::unique_ptr<RenderTextureView> view;
     uint32_t descriptor = 0, width = 0, height = 0;
@@ -3701,6 +3710,7 @@ struct Backend::Impl {
     Transition(list, dst, RenderTextureLayout::SHADER_READ);
     bound_fb = nullptr;  // the copy ended the render pass: the next draw binds its framebuffer again
     InvalidateDrawState();
+    copy.frame_id = guest_frame;
     fg.captured = true;
   }
 
@@ -3712,11 +3722,13 @@ struct Backend::Impl {
     const uint32_t age = fg.age;
     fg.age = 0;
     fg.previous_slot = Backend::kFramesInFlight;
-    if (!fg.requested || !fg.captured || !taa.ran || front_w != copy.width || front_h != copy.height)
+    if (!fg.requested || !fg.captured || !taa.ran || !taa.camera || front_w != copy.width || front_h != copy.height ||
+        taa.scene_id != guest_frame || copy.frame_id != taa.scene_id)
       return false;
     fg.previous_slot = slot;
     if (taa.reset || prev != (slot + Backend::kFramesInFlight - 1) % Backend::kFramesInFlight) return false;
     const auto& history = hdr_copies[prev];
+    if (history.frame_id != taa.previous_id || history.frame_id + 1 != copy.frame_id) return false;
     if (history.width != copy.width || history.height != copy.height || history.format != copy.format) return false;
     fg.age = std::min(age + 1, 10u);
     return true;
@@ -3746,6 +3758,8 @@ struct Backend::Impl {
     Transition(list, taa.motion.get(), RenderTextureLayout::SHADER_READ);
     Transition(list, fg.output.get(), RenderTextureLayout::GENERAL);
     metalfx::InterpolateInputs in;
+    in.frame_id = taa.scene_id;
+    in.previous_id = history.frame_id;
     in.color = copy.texture.get();
     in.prev_color = history.texture.get();
     in.ui = front;
@@ -3791,11 +3805,12 @@ struct Backend::Impl {
   bool SceneDraw(const uint8_t* r, uint32_t dc, const RenderTarget* depth) const {
     return depth && (dc & 2) && regs::Depth(r).base == 0 && regs::Surface(r).pitch == 1280;
   }
-  // A G-buffer draw of a vehicle or ped (its stencil reference: the class, 0x80 the player, who
-  // moves with the camera): its mesh and world matrix (see TemporalAA::MovingObject).
+  // Keep the player bit in the class so nearby pedestrians and vehicles
+  // cannot supply transforms for the player during a camera orbit.
   void CaptureObject(const FramePacket& f, const DrawCommand& d, uint32_t stencil) {
     const uint32_t ref = stencil & 0xFF, cls = ref & 0x7F;
-    if (!((stencil >> 16) & 0xFF) || (ref & 0x80) || !(cls == 1 || cls == 2 || cls == 5) || !d.vs_consts) return;
+    if (!((stencil >> 16) & 0xFF) || !(cls == 1 || cls == 2 || cls == 5) || !d.vs_consts) return;
+    if ((ref & 0x80) && !(taa.fsr || (fg.requested && fg.amd))) return;
     if (d.vs_use) {
       bool covered = false;
       for (const auto& run : d.vs_use->runs) covered = covered || (run.first == 0 && run.count >= 4);
@@ -3810,7 +3825,7 @@ struct Backend::Impl {
     if (std::fabs(o.world[15] - 1.0f) > 1e-3f || !std::isfinite(o.world[12]) || !std::isfinite(o.world[13]) ||
         !std::isfinite(o.world[14]))
       return;
-    o.cls = cls;
+    o.cls = ref;
     uint64_t key = d.vs_hash;
     for (uint64_t v : {uint64_t(d.streams[0].address) + d.streams[0].offset, uint64_t(d.index_address),
                        uint64_t(d.start), uint64_t(d.count), uint64_t(uint32_t(d.base_vertex))})
@@ -3824,7 +3839,7 @@ struct Backend::Impl {
   // number of objects (0: camera motion only).
   uint32_t UploadObjects(RenderCommandList* list) {
     taa.objects_moved = 0;
-    float ivp[16];
+    double ivp[16];
     if (!taa.previous || taa.objects.empty() || taa.previous_objects.empty() || !MatInvert(taa.vp, ivp)) return 0;
     struct Row {
       float m[16], center[4], dist;
@@ -3839,6 +3854,7 @@ struct Backend::Impl {
         const TemporalAA::MovingObject* best = nullptr;
         float best_d2 = 25.0f;  // at most 5 m a frame (~540 km/h at 30 fps)
         for (const auto& p : it->second) {
+          if (p.cls != o.cls) continue;
           const float dx = o.world[12] - p.world[12], dy = o.world[13] - p.world[13], dz = o.world[14] - p.world[14];
           const float d2 = dx * dx + dy * dy + dz * dz;
           if (d2 < best_d2) best_d2 = d2, best = &p;
@@ -3846,8 +3862,9 @@ struct Backend::Impl {
         if (!best) continue;
         float moved = 0;
         for (int i = 0; i < 16; i++) moved = std::max(moved, std::fabs(o.world[i] - best->world[i]));
-        if (moved < 1e-4f) continue;  // still: the camera's motion is right
-        float iw[16], a[16], b[16];
+        // A stationary player still moves across the screen when orbiting.
+        if (moved < 1e-4f && !(o.cls & 0x80)) continue;
+        double iw[16], a[16], b[16];
         if (!MatInvert(o.world, iw)) continue;
         Row row;
         MatMul(ivp, iw, a);                 // clip -> object (this frame)
@@ -3855,6 +3872,11 @@ struct Backend::Impl {
         MatMul(b, taa.previous_vp, row.m);  // -> clip (previous frame)
         row.center[0] = o.world[12], row.center[1] = o.world[13], row.center[2] = o.world[14];
         row.center[3] = float(o.cls);
+        // Player clothing and vehicle submeshes often repeat one transform.
+        if ((o.cls & 0x80) && std::any_of(rows.begin(), rows.end(), [&](const Row& r) {
+              return std::memcmp(r.center, row.center, sizeof(row.center)) == 0 &&
+                     std::memcmp(r.m, row.m, sizeof(row.m)) == 0;
+            })) continue;
         row.dist = 0;
         if (eye)
           for (int k = 0; k < 3; k++) row.dist += (o.world[12 + k] - eye[k]) * (o.world[12 + k] - eye[k]);
@@ -3884,7 +3906,7 @@ struct Backend::Impl {
       for (uint32_t r = 0; r < 4; r++) std::memcpy(texel(i, r), rows[i].m + 4 * r, 16);
       std::memcpy(texel(i, 4), rows[i].center, 16);
     }
-    for (uint32_t r = 0; r < 4; r++) std::memcpy(texel(kW - 1, r), ivp + 4 * r, 16);
+    for (uint32_t r = 0; r < 4; r++) std::copy_n(ivp + 4 * r, 4, texel(kW - 1, r));
     upload->unmap();
     Transition(list, taa.object_tex.get(), RenderTextureLayout::COPY_DEST);
     list->copyTextureRegion(RenderTextureCopyLocation::Subresource(taa.object_tex.get()),
@@ -3926,7 +3948,8 @@ struct Backend::Impl {
       if (!covered(0, 4) || !covered(8, 4)) return false;
     }
     const uint8_t* c = f.At(d.vs_consts);
-    float w[16], wvp[16], iw[16];
+    float w[16], wvp[16];
+    double iw[16];
     for (int i = 0; i < 16; i++) {
       uint32_t a = be32(c + 4 * i), b = be32(c + 128 + 4 * i);
       std::memcpy(&w[i], &a, 4);
@@ -3973,7 +3996,8 @@ struct Backend::Impl {
         uint32_t v = be32(c + 192 + 4 * i);  // c12-c15
         std::memcpy(&taa.view_inverse[i], &v, 4);
       }
-    float w[16], wvp[16], iw[16];
+    float w[16], wvp[16];
+    double iw[16];
     for (int i = 0; i < 16; i++) {
       uint32_t a = be32(c + 4 * i), b = be32(c + 128 + 4 * i);  // c0-c3, c8-c11
       std::memcpy(&w[i], &a, 4);
@@ -6712,7 +6736,9 @@ struct Backend::Impl {
       strip_snapped = true;
       StencilSnapshot(list, depth, 0x5151);
     }
-    const bool scene_draw = !taa.camera || taa.active ? SceneDraw(r, dc, depth) : false;
+    // Freeze the camera and object list once the scene's motion pass has run.
+    const bool scene_draw = (!taa.active || current_command <= taa.resolve_command) &&
+                            (!taa.camera || taa.active) && SceneDraw(r, dc, depth);
     if (scene_draw && !taa.camera) CaptureCamera(f, d);  // (also without anti-aliasing: captures, track log)
     else if (scene_draw && cam_votes_n < kCamVotes) VoteCamera(f, d);
     if (scene_draw && taa.active && !taa.spatial && !taa.gsr2 && (dc & 1)) CaptureObject(f, d, regs::Read(r, regs::RB_STENCILREFMASK));
@@ -9401,6 +9427,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   // Frame generation: the draw that copies the finished 3D image into the HUD's target, the first
   // after the last 1280x720 8_8_8_8 resolve before the frame's final one (see FrameGenState).
   s.taa.ran = false;
+  s.taa.scene_id = UINT64_MAX;
   s.taa.gbuffer_stencil = 0;
   s.fg.hudless_command = ~size_t(0);
   const bool amd = g_metal && REXCVAR_GET(gtav_native_fsr_framegen);
@@ -9518,15 +9545,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
     s.stream = nullptr;
   }
   const double loop_ms = ms_since(loop_start);
-  s.taa.previous_objects.swap(s.taa.objects);
-  s.taa.objects.clear();
-  if (s.taa.camera) {
-    if (g_metal) g_spirv_preload.EnterWorld();
-    std::memcpy(s.taa.previous_vp, s.taa.vp, sizeof(s.taa.vp));
-    s.taa.previous = true;
-  } else if (!s.taa.active) {
-    s.taa.previous = false;  // no scene: the next one starts without history
-  }
+  if (s.taa.camera && g_metal) g_spirv_preload.EnterWorld();
   const auto end_start = SlowClock::now();
   s.MergeContext(s.main_ctx);
   s.EndActiveQuery(list);  // a query is ended in the command list it began in
@@ -9724,7 +9743,20 @@ void Backend::BeginFrame(uint32_t slot) {
   impl_->SwapFrameState(impl_->parked[slot]);
 }
 
-void Backend::EndFrame(uint32_t slot) { impl_->SwapFrameState(impl_->parked[slot]); }
+void Backend::EndFrame(uint32_t slot) {
+  // Both the scaler and frame generation have consumed the old history.
+  auto& t = impl_->taa;
+  t.previous = t.camera && t.scene_id == impl_->guest_frame;
+  if (t.previous) {
+    std::memcpy(t.previous_vp, t.vp, sizeof(t.vp));
+    t.previous_id = t.scene_id;
+    t.previous_objects.swap(t.objects);
+  } else {
+    t.previous_objects.clear();
+  }
+  t.objects.clear();
+  impl_->SwapFrameState(impl_->parked[slot]);
+}
 
 bool Backend::Dumping() const { return impl_->dumping; }
 

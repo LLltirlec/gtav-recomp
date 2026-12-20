@@ -63,7 +63,7 @@ using Buffer = id<MTLBuffer>;
 constexpr int kFlowLevels = 4;
 constexpr int kMaxMips = 11;
 enum Pass { Dilate, Reproject, GameField, GamePyramid, FlowField, Disocclusion, InterpolateFrame,
-            ColorPyramid, Fill, Search, Filter, Scale, Luma, PassCount };
+            ColorPyramid, Fill, Search, Filter, Scale, Luma, DebugView, PassCount };
 
 Texture MakeTexture(id<MTLDevice> device, MTLPixelFormat format, int w, int h, int levels = 1) {
   auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
@@ -137,8 +137,9 @@ struct State {
     const char* sources[PassCount] = {reconstruct_and_dilate, reconstruct_previous_depth, game_motion_vector_field,
         compute_game_vector_field_inpainting_pyramid, optical_flow_vector_field, disocclusion_mask,
         interpolate, compute_inpainting_pyramid, inpainting, compute_optical_flow_advanced,
-        filter_optical_flow, scale_optical_flow_advanced, prepareLuma};
+        filter_optical_flow, scale_optical_flow_advanced, prepareLuma, debug_view};
     for (int i = 0; i < PassCount; ++i) {
+      if (i == DebugView && !FsrDebugView()) continue;
       NSError* error = nil;
       auto library = [gpu newLibraryWithSource:[NSString stringWithUTF8String:sources[i]] options:nil error:&error];
       auto function = [library newFunctionWithName:@"CS"];
@@ -162,6 +163,7 @@ struct State {
 }  // namespace
 
 bool FsrInterpolate(plume::RenderCommandList* list, const InterpolateInputs& in) {
+  if (in.previous_id + 1 != in.frame_id) return false;
   static State s{};
   @autoreleasepool {
     Texture color = (__bridge Texture)in.color->getNativeHandle();
@@ -260,11 +262,17 @@ bool FsrInterpolate(plume::RenderCommandList* list, const InterpolateInputs& in)
     [enc setBuffer:r->halfwayZ offset:0 atIndex:12];
     dispatch(enc,w,h);
 
-    enc = begin(GameField);
-    [enc setTexture:r->vectors atIndex:0]; [enc setTexture:r->depth atIndex:1];
-    [enc setTexture:prev atIndex:2]; [enc setTexture:color atIndex:3];
-    [enc setBuffer:r->gameX offset:0 atIndex:12]; [enc setBuffer:r->gameY offset:0 atIndex:13];
-    dispatch(enc,w,h);
+    // Finish the primary field before tracing secondary vectors into gaps.
+    // Otherwise the number of steps depends on threadgroup scheduling.
+    for (int pass = 0; pass < 2; ++pass) {
+      c.mode = pass;
+      enc = begin(GameField);
+      [enc setTexture:r->vectors atIndex:0]; [enc setTexture:r->depth atIndex:1];
+      [enc setTexture:prev atIndex:2]; [enc setTexture:color atIndex:3];
+      [enc setBuffer:r->gameX offset:0 atIndex:12]; [enc setBuffer:r->gameY offset:0 atIndex:13];
+      dispatch(enc,w,h);
+    }
+    c.mode = 0;
 
     auto reduce = [&](Pass pass, const Pyramid& pyramid) {
       for (int level = 0; level < pyramid.levels; ++level) {
@@ -294,6 +302,7 @@ bool FsrInterpolate(plume::RenderCommandList* list, const InterpolateInputs& in)
     dispatch(enc,w,h);
 
     enc = begin(InterpolateFrame);
+    // AMD's second counter is FrameIndexSinceLastReset, not the guest ID.
     const uint32_t counters[] = {0, in.frame_index};
     [enc setBuffer:r->gameX offset:0 atIndex:0]; [enc setBuffer:r->gameY offset:0 atIndex:1];
     [enc setBuffer:r->flowX offset:0 atIndex:2]; [enc setBuffer:r->flowY offset:0 atIndex:3];
@@ -307,6 +316,19 @@ bool FsrInterpolate(plume::RenderCommandList* list, const InterpolateInputs& in)
     [enc setTexture:r->colors.texture atIndex:1]; [enc setTexture:ui atIndex:2];
     [enc setTexture:color atIndex:3]; [enc setTexture:r->interpolated atIndex:4]; [enc setTexture:out atIndex:12];
     dispatch(enc,ow,oh);
+    if (FsrDebugView()) {
+      // SDK debug view leaves the middle row showing the interpolated result.
+      enc = begin(DebugView);
+      [enc setBuffer:r->gameX offset:0 atIndex:0]; [enc setBuffer:r->gameY offset:0 atIndex:1];
+      [enc setBuffer:r->flowX offset:0 atIndex:2]; [enc setBuffer:r->flowY offset:0 atIndex:3];
+      [enc setTexture:r->mask atIndex:4]; [enc setTexture:ui atIndex:5];
+      [enc setTexture:r->games.texture atIndex:6]; [enc setTexture:color atIndex:7];
+      [enc setTexture:out atIndex:12];
+      dispatch(enc,ow,oh);
+      if (in.frame_index == 1 || in.frame_id % 60 == 0)
+        REXLOG_INFO("[fsr-fg] debug view: history {}, scene + motion + depth {}, scale ({}, {})",
+                    in.previous_id, in.frame_id, c.motionScale[0], c.motionScale[1]);
+    }
     return true;
   }
 }

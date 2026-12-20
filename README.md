@@ -242,6 +242,14 @@ Camera cuts and missing input frames invalidate the pair. Interpolation can add 
   quarter-size planes from 1600×900. Game vectors retain the scene resolution.
   The game signals camera cuts. Inpainting uses per-level reductions. The HUD
   comparison ignores small SDR rounding differences to prevent false static regions.
+  To inspect a camera pan, launch with `GTAV_FSR_FG_DEBUG=1` and select AMD frame
+  generation. The FidelityFX debug view shows game motion, depth priority and
+  optical flow across the top. Red and green encode horizontal and vertical
+  displacement, with gray for zero motion. The middle shows the interpolated
+  scene. The bottom shows the disocclusion mask and the current frame before
+  and after HUD composition. The log reports consecutive guest frame IDs
+  and the scale used to convert motion from input pixels to UV coordinates.
+  Unset the variable and restart for normal playback.
   Regenerate the shaders with `tools/metal/fsr_framegen.py` using the same arguments
   as `fsr2.py`. AMD takes priority if both flags are set in a configuration file.
 * Apple (`gtav_native_metalfx_framegen`) requires MetalFX frame interpolation support

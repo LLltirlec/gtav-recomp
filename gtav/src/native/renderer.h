@@ -8,8 +8,16 @@
 #pragma once
 
 #include <cstdint>
+#ifdef __APPLE__
+#include <atomic>
+#endif
 
 namespace gtav::native {
+
+#ifdef __APPLE__
+// Source cadence for the guest limiter. Zero while interpolation is inactive.
+inline std::atomic<int32_t> fsr_source_rate{0};
+#endif
 
 // True when the native renderer is enabled (any mode other than off).
 bool Active();

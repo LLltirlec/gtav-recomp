@@ -59,6 +59,7 @@ struct State {
   Texture currentLuma[2], accumulation[2], shading, pyramid, farMip, farDepth;
   Texture surfaces[2], reactive;
   float lastX = 0, lastY = 0;
+  uint64_t last_id = UINT64_MAX;
   Texture depth, lockInput, masks, prepared, newLocks, light, zero;
   id<MTLBuffer> nearest;
   int width = 0, height = 0, outWidth = 0, outHeight = 0, frame = 0;
@@ -157,7 +158,7 @@ bool FsrScale(plume::RenderCommandList* list, const TemporalInputs& in, bool fsr
   Texture out = (__bridge Texture)in.output->getNativeHandle();
   int w = in.color_width, h = in.color_height, ow = int(out.width), oh = int(out.height);
   if (!color || !depth || !motion || w < 32 || h < 32 || ow < w || oh < h) return false;
-  bool reset = in.reset;
+  bool reset = in.reset || s.last_id == UINT64_MAX || s.last_id + 1 != in.frame_id;
   if (s.device != color.device || s.fsr3 != fsr3) {
     s = State{};
     if (!s.compile(color.device, fsr3)) return false;
@@ -202,6 +203,7 @@ bool FsrScale(plume::RenderCommandList* list, const TemporalInputs& in, bool fsr
     [blit endEncoding];
   }
   int cur = s.frame & 1, prev = cur ^ 1;
+  s.last_id = in.frame_id;
   float ty = std::tan(fov * 0.00872664626f), tx = ty * w / h;
   float q = nearPlane / (farPlane - nearPlane);
   Constants c{{w,h},{w,h},{ow,oh},{int(color.width),int(color.height)},{w/32,h/32},4,s.frame,

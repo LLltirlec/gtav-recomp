@@ -9,6 +9,7 @@
 #include "capture.h"
 #include "frame.h"
 #include "menu.h"
+#include "metalfx.h"
 #include "controls.h"
 #include "paths.h"
 #include "shader_compiler.h"
@@ -98,6 +99,7 @@ REXCVAR_DECLARE(int32_t, gtav_fps_limit);
 REXCVAR_DECLARE(bool, gtav_native_tv_look);
 REXCVAR_DECLARE(bool, gtav_native_hdr);
 REXCVAR_DECLARE(int32_t, gtav_native_metalfx_aa);
+REXCVAR_DECLARE(bool, gtav_native_fsr_framegen);
 REXCVAR_DECLARE(double, gtav_native_hdr_peak);
 REXCVAR_DEFINE_BOOL(gtav_native_metal_pacing, true, "GTAV",
                     "Metal with --gtav_fps_limit: every frame stays on screen 1/limit s, on the display's refresh "
@@ -1751,6 +1753,7 @@ class Renderer {
     plume::RenderTexture* generated = nullptr;
     const uint32_t descriptor = backend_.FrameGen(list, front, dt, &generated);
     generated_descriptor_ = descriptor;
+    generated_texture_ = generated;
     // Every 10 s: how many of the game's frames got a generated one before them, for the log.
     (descriptor ? framegen_made_ : framegen_skipped_)++;
     if (now - framegen_logged_ >= std::chrono::seconds(10)) {
@@ -1763,6 +1766,22 @@ class Renderer {
     }
     uint32_t image = 0;
     bool acquired = false;
+    // On Metal, requesting the next drawable may block for an entire refresh.
+    // Submit AMD's optical flow and interpolation immediately after the scene.
+    // The window blit stays on this queue and is covered by the real frame's fence.
+    if (descriptor && g_metal && REXCVAR_GET(gtav_native_fsr_framegen)) {
+      auto& blit = gen_blits_[slot][pair_[slot]];
+      if (!blit) blit = queue_cmd_->createCommandList();
+      if (blit) {
+        list->end();
+        submitter_.Push([this, list] {
+          const plume::RenderCommandList* l = list;
+          queue_cmd_->executeCommandLists(&l, 1, nullptr, 0, nullptr, 0, nullptr);
+        });
+        list = blit.get();
+        list->begin();
+      }
+    }
     if (descriptor) {
       std::lock_guard lock(present_mutex_);
       acquired = swapchain_->acquireTexture(nullptr, &image);
@@ -1822,6 +1841,10 @@ class Renderer {
                                   : (limit > 0 ? limit : 0);
     const double duration =
         rate > 0 && REXCVAR_GET(gtav_native_metal_pacing) ? 1.0 / (rate * (framegen ? 2 : 1)) - 0.001 : 0.0;
+#ifdef __APPLE__
+    fsr_source_rate.store(framegen && duration > 0 && REXCVAR_GET(gtav_native_fsr_framegen) ? rate : 0,
+                          std::memory_order_relaxed);
+#endif
     if (duration != present_minimum_) {
       present_minimum_ = duration;
       swapchain_->setPresentMinimumDuration(duration);
@@ -2069,6 +2092,11 @@ class Renderer {
     generated_descriptor_ = 0;
     const bool framegen = backend_ok_ && backend_.PrepareFrameGen() && front &&
                           PresentGenerated(slot, front, menu_data);
+    if (framegen && REXCVAR_GET(gtav_native_fsr_framegen) && metalfx::FsrDebugView()) {
+      // Keep the diagnostic grid visible across both refreshes.
+      front = generated_texture_;
+      front_descriptor = generated_descriptor_;
+    }
     uint32_t image = 0;
     list_ = present_lists_[slot][pair_[slot]].get();
     list_->begin();
@@ -2829,8 +2857,10 @@ class Renderer {
   std::unique_ptr<DeferredCommandList> deferred_;  // --gtav_native_record_thread
   std::unique_ptr<plume::RenderCommandList> present_lists_[Backend::kFramesInFlight][2];  // window copy
   std::unique_ptr<plume::RenderCommandList> gen_lists_[Backend::kFramesInFlight][2];  // generated frame (PresentGenerated)
+  std::unique_ptr<plume::RenderCommandList> gen_blits_[Backend::kFramesInFlight][2];
   std::chrono::steady_clock::time_point framegen_last_;
   uint32_t generated_descriptor_ = 0;  // this frame's generated frame (PresentGenerated), 0: none
+  plume::RenderTexture* generated_texture_ = nullptr;
   uint32_t framegen_made_ = 0, framegen_skipped_ = 0;
   std::chrono::steady_clock::time_point framegen_logged_;
   // Record workers: the command lists of a frame's chunks after the first, per slot and pair like

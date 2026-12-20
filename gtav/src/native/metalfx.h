@@ -5,15 +5,25 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 
 #include <plume_render_interface.h>
 
 namespace gtav::native::metalfx {
 
+inline bool FsrDebugView() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("GTAV_FSR_FG_DEBUG");
+    return value && *value == '1';
+  }();
+  return enabled;
+}
+
 // Temporal anti-aliasing (and upscaling when output is larger than color_width x color_height):
 // the jittered scene colour, its depth (Depth32Float), camera motion in pixels (RG16Float, this
 // frame's position to the previous frame's) and the jitter of this frame's draws, in pixels.
 struct TemporalInputs {
+  uint64_t frame_id = 0;  // guest frame, independent of the scaler's local history age
   plume::RenderTexture* color = nullptr;
   uint32_t color_width = 0, color_height = 0;
   plume::RenderTexture* depth = nullptr;
@@ -30,6 +40,7 @@ struct TemporalInputs {
 // and this one's HUD-less colour, with this frame's HUD (ui: the finished frame, colour and HUD
 // composited) laid over it. Depth and motion as TemporalInputs, at input_width x input_height.
 struct InterpolateInputs {
+  uint64_t frame_id = 0, previous_id = 0;
   plume::RenderTexture* color = nullptr;  // this frame without the HUD
   plume::RenderTexture* prev_color = nullptr;
   plume::RenderTexture* ui = nullptr;  // this frame as shown
