@@ -78,7 +78,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    int2 _pad2;
+    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
 };
 
 struct type_RWStructuredBuffer_uint
@@ -337,7 +337,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    int2 _pad2;
+    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
 };
 
 struct type_RWStructuredBuffer_uint
@@ -456,7 +456,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    int2 _pad2;
+    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
 };
 
 struct type_RWStructuredBuffer_uint
@@ -814,7 +814,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    int2 _pad2;
+    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
 };
 
 struct type_StructuredBuffer_uint
@@ -1011,7 +1011,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    int2 _pad2;
+    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
 };
 
 struct type_RWStructuredBuffer_uint
@@ -1405,7 +1405,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    int2 _pad2;
+    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
 };
 
 struct type_StructuredBuffer_uint
@@ -1682,7 +1682,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    int2 _pad2;
+    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
 };
 
 struct type_StructuredBuffer_uint
@@ -1825,32 +1825,146 @@ kernel void CS(const device type_StructuredBuffer_uint& r_game_motion_vector_fie
             {
                 _368 = _312;
             }
-            float2 _376 = float2(fast::clamp(r_disocclusion_mask.sample(s_LinearClamp, (_144 * (_153 / float2(cbFI.maxRenderSize))), level(0.0)).xy, float2(0.0), float2(1.0)) == float2(1.0));
-            float2 _378 = _150 + (_258 * _159);
-            float2 _383 = fast::clamp((precise::min(_378, float2(1.0) - _378) * _149) + float2(0.5), float2(0.0), float2(1.0));
-            float4 _390 = r_previous_interpolation_source.sample(s_LinearClamp, _378, level(0.0));
-            bool _392 = (_383.x * _383.y) == 0.0;
-            float3 _394 = select(float3(_390.x, _390.y, _390.z), float3(0.0), bool3(_392));
-            float2 _397 = _150 + ((-_258) * _159);
-            float2 _402 = fast::clamp((precise::min(_397, float2(1.0) - _397) * _149) + float2(0.5), float2(0.0), float2(1.0));
-            bool _409 = (_402.x * _402.y) == 0.0;
-            bool3 _410 = bool3(_409);
-            float3 _411 = select(r_current_interpolation_source.sample(s_LinearClamp, _397, level(0.0)).xyz, float3(0.0), _410);
-            float2 _413 = _150 + (_368 * _159);
-            float2 _418 = fast::clamp((precise::min(_413, float2(1.0) - _413) * _149) + float2(0.5), float2(0.0), float2(1.0));
-            float _421 = _418.x * _418.y;
-            float4 _423 = r_previous_interpolation_source.sample(s_LinearClamp, _413, level(0.0));
-            float3 _427 = select(float3(_423.x, _423.y, _423.z), float3(0.0), bool3(_421 == 0.0));
-            float2 _430 = _150 + ((-_368) * _159);
-            float2 _435 = fast::clamp((precise::min(_430, float2(1.0) - _430) * _149) + float2(0.5), float2(0.0), float2(1.0));
-            float _438 = _435.x * _435.y;
-            float3 _444 = select(r_current_interpolation_source.sample(s_LinearClamp, _430, level(0.0)).xyz, float3(0.0), bool3(_438 == 0.0));
-            float _448 = _376.x * float(!(!(((_271 > 0.0) && (_271 < 1.0)) && ((_275 > 0.0) && (_275 < 1.0)))));
-            float _452 = _376.y * float(!(!(((_260 > 0.0) && (_260 < 1.0)) && ((_264 > 0.0) && (_264 < 1.0)))));
-            float3 _475;
-            if (_392)
+            float2 _375 = float2(fast::clamp(r_disocclusion_mask.sample(s_LinearClamp, (_143 * (_152 / float2(cbFI.maxRenderSize))), level(0.0)).xy, float2(0.0), float2(1.0)) == float2(1.0));
+            float2 _379 = ((_149 + (_257 * _158)) * _148) - float2(0.5) + cbFI.prevJitter;
+            float2 _380 = floor(_379);
+            int2 _381 = int2(_380);
+            float2 _382 = _379 - _380;
+            float _383 = _382.x;
+            float _384 = 1.0 - _383;
+            float _385 = _382.y;
+            float _386 = 1.0 - _385;
+            spvUnsafeArray<float, 4> _391 = spvUnsafeArray<float, 4>({ _384 * _386, _383 * _386, _384 * _385, _383 * _385 });
+            spvUnsafeArray<float, 4> _94 = _391;
+            float3 _393;
+            float _396;
+            _393 = float3(0.0);
+            _396 = 0.0;
+            float3 _394;
+            float _397;
+            for (int _398 = 0; _398 < 4; _393 = _394, _396 = _397, _398++)
             {
-                _475 = _411;
+                int2 _405 = _381 + _87[_398];
+                int _406 = _405.x;
+                int _413 = _405.y;
+                if ((((_406 >= cbFI.colorRectBase.x) && (_406 < (cbFI.colorRectSize.x + cbFI.colorRectBase.x))) && (_413 >= cbFI.colorRectBase.y)) && (_413 < (cbFI.colorRectSize.y + cbFI.colorRectBase.y)))
+                {
+                    _394 = _393 + (r_previous_interpolation_source.read(uint2(uint2(_405)), 0u).xyz * _94[_398]);
+                    _397 = _396 + _94[_398];
+                }
+                else
+                {
+                    _394 = _393;
+                    _397 = _396;
+                }
+            }
+            float3 _436 = select(float3(0.0), _393 / float3(_396), bool3(_396 != 0.0));
+            float2 _441 = ((_149 + ((-_257) * _158)) * _148) - float2(0.5) + cbFI.fJitter;
+            float2 _442 = floor(_441);
+            int2 _443 = int2(_442);
+            float2 _444 = _441 - _442;
+            float _445 = _444.x;
+            float _446 = 1.0 - _445;
+            float _447 = _444.y;
+            float _448 = 1.0 - _447;
+            spvUnsafeArray<float, 4> _453 = spvUnsafeArray<float, 4>({ _446 * _448, _445 * _448, _446 * _447, _445 * _447 });
+            spvUnsafeArray<float, 4> _96 = _453;
+            float3 _455;
+            float _458;
+            _455 = float3(0.0);
+            _458 = 0.0;
+            float3 _456;
+            float _459;
+            for (int _460 = 0; _460 < 4; _455 = _456, _458 = _459, _460++)
+            {
+                int2 _467 = _443 + _87[_460];
+                int _468 = _467.x;
+                int _475 = _467.y;
+                if ((((_468 >= cbFI.colorRectBase.x) && (_468 < (cbFI.colorRectSize.x + cbFI.colorRectBase.x))) && (_475 >= cbFI.colorRectBase.y)) && (_475 < (cbFI.colorRectSize.y + cbFI.colorRectBase.y)))
+                {
+                    _456 = _455 + (r_current_interpolation_source.read(uint2(uint2(_467)), 0u).xyz * _96[_460]);
+                    _459 = _458 + _96[_460];
+                }
+                else
+                {
+                    _456 = _455;
+                    _459 = _458;
+                }
+            }
+            float3 _498 = select(float3(0.0), _455 / float3(_458), bool3(_458 != 0.0));
+            float2 _502 = ((_149 + (_367 * _158)) * _148) - float2(0.5) + cbFI.prevJitter;
+            float2 _503 = floor(_502);
+            int2 _504 = int2(_503);
+            float2 _505 = _502 - _503;
+            float _506 = _505.x;
+            float _507 = 1.0 - _506;
+            float _508 = _505.y;
+            float _509 = 1.0 - _508;
+            spvUnsafeArray<float, 4> _514 = spvUnsafeArray<float, 4>({ _507 * _509, _506 * _509, _507 * _508, _506 * _508 });
+            spvUnsafeArray<float, 4> _98 = _514;
+            float3 _516;
+            float _519;
+            _516 = float3(0.0);
+            _519 = 0.0;
+            float3 _517;
+            float _520;
+            for (int _521 = 0; _521 < 4; _516 = _517, _519 = _520, _521++)
+            {
+                int2 _528 = _504 + _87[_521];
+                int _529 = _528.x;
+                int _536 = _528.y;
+                if ((((_529 >= cbFI.colorRectBase.x) && (_529 < (cbFI.colorRectSize.x + cbFI.colorRectBase.x))) && (_536 >= cbFI.colorRectBase.y)) && (_536 < (cbFI.colorRectSize.y + cbFI.colorRectBase.y)))
+                {
+                    _517 = _516 + (r_previous_interpolation_source.read(uint2(uint2(_528)), 0u).xyz * _98[_521]);
+                    _520 = _519 + _98[_521];
+                }
+                else
+                {
+                    _517 = _516;
+                    _520 = _519;
+                }
+            }
+            float3 _559 = select(float3(0.0), _516 / float3(_519), bool3(_519 != 0.0));
+            float2 _564 = ((_149 + ((-_367) * _158)) * _148) - float2(0.5) + cbFI.fJitter;
+            float2 _565 = floor(_564);
+            int2 _566 = int2(_565);
+            float2 _567 = _564 - _565;
+            float _568 = _567.x;
+            float _569 = 1.0 - _568;
+            float _570 = _567.y;
+            float _571 = 1.0 - _570;
+            spvUnsafeArray<float, 4> _576 = spvUnsafeArray<float, 4>({ _569 * _571, _568 * _571, _569 * _570, _568 * _570 });
+            spvUnsafeArray<float, 4> _100 = _576;
+            float3 _578;
+            float _581;
+            _578 = float3(0.0);
+            _581 = 0.0;
+            float3 _579;
+            float _582;
+            for (int _583 = 0; _583 < 4; _578 = _579, _581 = _582, _583++)
+            {
+                int2 _590 = _566 + _87[_583];
+                int _591 = _590.x;
+                int _598 = _590.y;
+                if ((((_591 >= cbFI.colorRectBase.x) && (_591 < (cbFI.colorRectSize.x + cbFI.colorRectBase.x))) && (_598 >= cbFI.colorRectBase.y)) && (_598 < (cbFI.colorRectSize.y + cbFI.colorRectBase.y)))
+                {
+                    _579 = _578 + (r_current_interpolation_source.read(uint2(uint2(_590)), 0u).xyz * _100[_583]);
+                    _582 = _581 + _100[_583];
+                }
+                else
+                {
+                    _579 = _578;
+                    _582 = _581;
+                }
+            }
+            float3 _621 = select(float3(0.0), _578 / float3(_581), bool3(_581 != 0.0));
+            float _625 = _375.x * float(!(!(((_270 > 0.0) && (_270 < 1.0)) && ((_274 > 0.0) && (_274 < 1.0)))));
+            float _629 = _375.y * float(!(!(((_259 > 0.0) && (_259 < 1.0)) && ((_263 > 0.0) && (_263 < 1.0)))));
+            bool _648 = _396 == 0.0;
+            float3 _655;
+            if (_648)
+            {
+                _655 = _498;
             }
             else
             {
@@ -1916,7 +2030,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    int2 _pad2;
+    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
 };
 
 struct type_Reduction
@@ -2129,7 +2243,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    int2 _pad2;
+    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
 };
 
 constant float3 _89 = {};
