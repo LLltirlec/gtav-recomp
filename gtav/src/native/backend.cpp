@@ -194,7 +194,15 @@ REXCVAR_DEFINE_DOUBLE(gtav_native_pipeline_wait_ms, GTAV_PIPELINE_WAIT_DEFAULT, 
 // Live experiments for the clear-sky slabs (settable while running through logs/menu_set).
 REXCVAR_DEFINE_BOOL(gtav_native_colorless, true, "GTAV",
                     "Depth-only draws keep the bound pass's colour attachments with writes off (fewer passes)");
-REXCVAR_DEFINE_BOOL(gtav_native_keep_targets, false, "GTAV",
+// Tile GPUs store and reload every attachment when a pass ends. GTA's G-buffer and lighting
+// switch subsets of the same targets many times a frame; keeping the bound set cut ~2 ms of
+// GPU time on the M1 in the open world.
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+#define GTAV_KEEP_TARGETS_DEFAULT true
+#else
+#define GTAV_KEEP_TARGETS_DEFAULT false
+#endif
+REXCVAR_DEFINE_BOOL(gtav_native_keep_targets, GTAV_KEEP_TARGETS_DEFAULT, "GTAV",
                     "Draws into some of the bound pass's attachments (fewer colour targets, or no depth) keep the "
                     "pass and leave the others unwritten, instead of starting a pass with the smaller set (live)");
 REXCVAR_DEFINE_INT32(gtav_native_cube_every, 1, "GTAV",
@@ -422,7 +430,15 @@ REXCVAR_DEFINE_INT32(gtav_native_warm_keep_runs, GTAV_WARM_KEEP_RUNS_DEFAULT, "G
 REXCVAR_DEFINE_BOOL(gtav_native_warm_gate_all, GTAV_WARM_GATE_ALL_DEFAULT, "GTAV",
                     "Pipeline warm-up: the start-up gate waits for every saved pipeline, not only the ones the "
                     "last three runs used");
-REXCVAR_DEFINE_INT32(gtav_native_hash_qos, 0, "GTAV",
+// Utility keeps the three hash workers from sitting on the same performance cores as the
+// user-interactive render thread. On the M1 that contention showed up as a uniform slowdown
+// of every record stage after a couple of minutes in the open world.
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+#define GTAV_HASH_QOS_DEFAULT 1
+#else
+#define GTAV_HASH_QOS_DEFAULT 0
+#endif
+REXCVAR_DEFINE_INT32(gtav_native_hash_qos, GTAV_HASH_QOS_DEFAULT, "GTAV",
                      "Apple (live): scheduling class of the --gtav_native_hash_threads workers. 0: default, "
                      "1: utility, 2: user-initiated, 3: user-interactive (the render thread's)");
 REXCVAR_DEFINE_INT32(gtav_native_texture_min_lod, 0, "GTAV",
@@ -2031,7 +2047,7 @@ struct CachedTexture {
   WatchState watch;
   uint64_t full_frame = 0;  // last full hash of the guest bytes
   // Hashed ahead on the hash pool at the start of the frame (PreHash): valid for pre_frame.
-  uint64_t pre_frame = ~0ull, pre_index = 0, pre_sampled = 0;
+  uint64_t pre_frame = ~0ull, pre_index = 0;
   uint32_t pre_words[6] = {};
   bool failed = false;
   bool all_zero = false;  // decoded texels all zero (guest data not streamed in yet?)
@@ -2064,7 +2080,7 @@ struct PreHashItem {
   const uint8_t* guest;  // buffer: guest bytes; texture: nullptr (words below)
   uint64_t size;
   uint32_t words[6];
-  uint64_t raw = 0, sampled = 0;
+  uint64_t raw = 0;
 };
 
 class HashPool {
@@ -2189,7 +2205,6 @@ class HashPool {
           it.raw = XXH3_64bits_withSeed(it.guest, size_t(it.size), 0);
         } else {
           it.raw = HashGuestTexture(it.words);
-          it.sampled = HashGuestTexture(it.words, true);
         }
         batch->ready[i].store(1, std::memory_order_release);
       }
@@ -3803,6 +3818,16 @@ struct Backend::Impl {
   bool ScenePhase() const {
     return taa.active && taa.scene_scale != rs && current_command <= taa.resolve_command && !post_phase_override;
   }
+  // AMD temporal reconstruction: mip = log2(render/display) - 1. Native AA still wants -1,
+  // because jitter recovers detail only from a sharper-than-output sample. Spatial scalers
+  // keep the ordinary LOD. Applied only to draws before the scene resolve.
+  float TemporalMipBias() const {
+    if (!taa.active || taa.spatial || taa.gsr2 || post_phase_override) return 0.0f;
+    if (taa.resolve_command == ~size_t(0) || current_command > taa.resolve_command) return 0.0f;
+    const float display = std::max(rs, 1e-3f);
+    const float render = std::max(taa.scene_scale, 1e-3f);
+    return std::log2(render / display) - 1.0f;
+  }
 
   // A draw into the 3D scene: depth tested into the full-width scene depth at EDRAM 0.
   bool SceneDraw(const uint8_t* r, uint32_t dc, const RenderTarget* depth) const {
@@ -4311,7 +4336,10 @@ struct Backend::Impl {
   void MarkCubeSkips(const FramePacket& f) {
     skip_commands.clear();
     const int every = REXCVAR_GET(gtav_native_cube_every);
-    if (every <= 1 || frame % uint64_t(every) == 0) return;
+    // With half-rate reflections on Metal, update three faces on each
+    // frame to spread the cost. A new face must still be initialized.
+    const bool stagger = g_metal && every == 2;
+    if (every <= 1 || (!stagger && frame % uint64_t(every) == 0)) return;
     for (size_t i = 0; i < f.commands.size(); i++) {
       if (f.commands[i].kind != CommandKind::kResolve) continue;
       const ResolveCommand& rc = f.resolves[f.commands[i].index];
@@ -4320,6 +4348,7 @@ struct Backend::Impl {
       const uint32_t base = FetchBaseAddress(words) & 0x1FFFFFFF;
       const uint32_t dw = (words[2] & 0x1FFF) + 1, dh = ((words[2] >> 13) & 0x1FFF) + 1;
       if (source >= 4 || !base || ((words[5] >> 9) & 3) != 3 || dw != dh || rc.dest_level || rc.dest_face >= 6) continue;
+      if (stagger && (rc.dest_face & 1) == (frame & 1)) continue;
       const uint8_t* r = f.At(rc.regs);
       const auto surface = regs::Surface(r);
       if (!surface.msaa) continue;
@@ -5131,20 +5160,17 @@ struct Backend::Impl {
         pre = PreHashed(t.pre_index);
       else
         prehash_misses += prehash_on;
-      if (pre) {
-        raw = pre->raw;
-        t.pre_sampled = pre->sampled;
-      } else {
-        raw = HashGuestTexture(words);
-        t.pre_sampled = HashGuestTexture(words, true);
-      }
+      raw = pre ? pre->raw : HashGuestTexture(words);
+      // Small textures are fully checked each frame. Only large ones compare
+      // samples between full checks. New entries have no decoded size yet.
+      if (!t.texture || t.bytes > kSmallTexture)
+        t.sampled_hash = HashGuestTexture(words, true);
     }
     if (prehash_on && t.bytes <= kSmallTexture) {
       prehash_next.push_back({key, nullptr, 0, {}});
       std::memcpy(prehash_next.back().words, words, 24);
     }
     t.full_frame = frame;
-    t.sampled_hash = t.pre_sampled;
     t.sample_frame = frame;
     if (!check_relocated && t.texture && raw && raw == t.raw_hash) {
       t.checked_frame = frame;
@@ -5167,6 +5193,8 @@ struct Backend::Impl {
     t.checked_frame = frame;
     t.raw_hash = raw;
     texture_bytes_total += dec.data.size() - t.bytes;
+    if (t.texture && t.bytes <= kSmallTexture && dec.data.size() > kSmallTexture)
+      t.sampled_hash = HashGuestTexture(words, true);
     t.bytes = dec.data.size();
     if (t.texture && t.content == content) return t.descriptor;
     t.content = content;
@@ -5230,7 +5258,8 @@ struct Backend::Impl {
     // Filters and LOD range as the SDK texture cache derives them (GetSamplerParameters /
     // WriteSampler): any anisotropy (even 1:1) means trilinear, the basemap mip filter (2) samples
     // only the first level, levels start at mip_min_level, and the fetch constant's LOD bias
-    // (dword 4 bits 12-21, 5 fractional bits; the SDK adds it in the shader) shifts the LOD.
+    // (dword 4 bits 12-21, 5 fractional bits) shifts the LOD. Metal applies that bias, plus the
+    // temporal upscaler's scene bias, through the sampler on macOS 26 and newer.
     uint32_t mip_filter = (words[3] >> 23) & 3;
     uint32_t aniso = std::min((words[3] >> 25) & 7, 5u);
     bool base_map = mip_filter == 2;
@@ -5248,12 +5277,12 @@ struct Backend::Impl {
     s.minLOD = float((words[4] >> 2) & 15);
     s.maxLOD = base_map ? s.minLOD + 0.25f : float((words[4] >> 6) & 15);
     if (s.maxLOD < s.minLOD) s.maxLOD = s.minLOD;
-    // --gtav_native_texture_min_lod: skip the largest mip levels of mipmapped textures (Metal has no
-    // sampler LOD bias, MoltenVK ignores mipLodBias; a min LOD clamp works). Each level quarters the
+    // --gtav_native_texture_min_lod: skip the largest mip levels of mipmapped textures. A min LOD
+    // clamp works on every Metal version; sampler lodBias needs macOS 26. Each level quarters the
     // bytes a fetch reads: the prologue's snow terrain (73 fetches a pixel) is bandwidth bound on phones.
     if (const int32_t skip = REXCVAR_GET(gtav_native_texture_min_lod); skip > 0 && !base_map && s.maxLOD > s.minLOD)
       s.minLOD = std::min(s.minLOD + float(skip), s.maxLOD);
-    s.mipLODBias = float(int32_t(words[4] << 10) >> 22) / 32.0f;
+    s.mipLODBias = float(int32_t(words[4] << 10) >> 22) / 32.0f + TemporalMipBias();
     if (REXCVAR_GET(gtav_native_point_float32)) {
       switch (words[1] & 0x3F) {
         case 22:  // k_24_8
@@ -5887,6 +5916,7 @@ struct Backend::Impl {
     const BlockMemo* bm = nullptr;  // the block memo entry holding this block's slots (sc 0-191)
     uint64_t hash = 0;              // its hash when stored: a reused entry no longer matches
     uint32_t offset = 0;
+    uint32_t sources = 0;           // source array offset within the same frame packet
     uint32_t mask = 0;              // the slots the entry was built for
     bool valid = false;
   } fetch_cache;
@@ -5896,13 +5926,12 @@ struct Backend::Impl {
   struct BlockMemo {
     uint64_t hash = 0;
     uint32_t generation = 0;
-    std::array<uint32_t, 192> sc{};
+    float mip_bias = 0;
     const uint32_t* frame_block = nullptr;  // split path: the block's copy in this frame's arena (NewSlotBlock)
     std::array<RenderTexture*, 32> tex{};  // per slot: resolved texture to Transition on a hit
     uint32_t tex_mask = 0;                 // slots with one
-    bool memoizable = true;
     uint32_t key_size = 0;
-    std::array<uint8_t, 4 + 768> key{};  // the slot mask, then the six words of each sampled slot
+    std::array<uint8_t, 4 + 32 * 28> key{};  // mask, then six fetch words and a source ID per sampled slot
   };
   static constexpr uint32_t kBlockMemoSize = 1024;
   std::vector<BlockMemo> block_memo = std::vector<BlockMemo>(kBlockMemoSize);
@@ -5915,8 +5944,9 @@ struct Backend::Impl {
   // bucket in resolve_seen; an entry filled before the stamp is stale.
   struct SlotMemo {
     uint32_t words[6];
-    uint32_t dim, descriptor, sampler, generation;
+    uint32_t dim, descriptor, sampler, generation, source;
     uint32_t filled = 0;  // resolve_count when filled
+    float mip_bias = 0;  // temporal scene bias baked into `sampler`
     RenderTexture* tex = nullptr;  // resolved texture: Transition again on a hit (layout, pending clears)
   };
   static uint32_t ResolveBucket(uint32_t base) { return ((base & 0x1FFFFFFF) * 0x9E3779B1u) >> 22; }  // 1024
@@ -6782,9 +6812,14 @@ struct Backend::Impl {
     const uint32_t tex_mask =
         dumping ? ~0u : (d.vs_use ? d.vs_use->texture_mask : ~0u) | (d.ps_use ? d.ps_use->texture_mask : ~0u);
     const uint8_t* sources = d.texture_sources ? f.At(d.texture_sources) : nullptr;
-    const bool no_memo = dumping || sources || !REXCVAR_GET(gtav_native_slot_memo);
+    // Source IDs are stable for this packet. Identical fetch words can name different
+    // streamed objects, so include the ID in both caches. A new source still has to
+    // pass FollowTextureMove, even when it reuses an earlier object's GPU address.
+    const bool no_memo = dumping || !REXCVAR_GET(gtav_native_slot_memo);
+    const float mip_bias = TemporalMipBias();
     if (dumping) texture_log.clear();
     bool fetch_cached = !no_memo && fetch_cache.valid && fetch_cache.offset == d.fetch && fetch_cache.mask == tex_mask &&
+                        fetch_cache.sources == d.texture_sources && fetch_cache.bm->mip_bias == mip_bias &&
                         fetch_cache.bm->hash == fetch_cache.hash && fetch_cache.bm->generation == slot_generation;
     // A memo hit hands back descriptors without TextureDescriptor: the resolved (render-target)
     // textures behind them still need SHADER_READ and their pending clears flushed, as a lookup
@@ -6802,19 +6837,24 @@ struct Backend::Impl {
     tprof.cached_blocks += fetch_cached;
     BlockMemo* bm = nullptr;      // the entry to fill (a block memo miss)
     BlockMemo* bm_hit = nullptr;  // the entry this draw's slots came from or went to
-    uint8_t key[4 + 768];
+    decltype(BlockMemo::key) key;
     uint32_t key_size = 0;
     if (!fetch_cached && !no_memo) {
-      std::memcpy(key, &tex_mask, 4);
+      std::memcpy(key.data(), &tex_mask, 4);
       key_size = 4;
       for (uint32_t m = tex_mask; m; m &= m - 1) {
-        std::memcpy(key + key_size, fetch + std::countr_zero(m) * 24, 24);
+        const unsigned slot = std::countr_zero(m);
+        std::memcpy(key.data() + key_size, fetch + slot * 24, 24);
         key_size += 24;
+        if (sources) {
+          std::memcpy(key.data() + key_size, sources + slot * 4, 4);
+          key_size += 4;
+        }
       }
-      uint64_t h = Hash(key, key_size);
+      uint64_t h = Hash(key.data(), key_size);
       bm = &block_memo[h & (kBlockMemoSize - 1)];
       if (bm->generation == slot_generation && bm->hash == h && bm->key_size == key_size &&
-          std::memcmp(bm->key.data(), key, key_size) == 0) {
+          bm->mip_bias == mip_bias && std::memcmp(bm->key.data(), key.data(), key_size) == 0) {
         slots = bm->frame_block;
         rebind(*bm);
         block_memo_hits++;
@@ -6822,13 +6862,15 @@ struct Backend::Impl {
         bm_hit = bm;
         bm = nullptr;
       } else {
+        bm->generation = 0;  // the draw may exit early on an unavailable texture
         bm->hash = h;
+        bm->mip_bias = mip_bias;
       }
     }
     auto slots_start = prof.on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     uint32_t slot_tex_mask = 0;
     bool block_memoizable = true;
-    std::array<RenderTexture*, 32> slot_tex;
+    std::array<RenderTexture*, 32> slot_tex{};
     uint32_t* sc = nullptr;
     if (!fetch_cached) slots = sc = NewSlotBlock();
     for (uint32_t slot = 0; slot < 32 && !fetch_cached; slot++) {
@@ -6856,10 +6898,13 @@ struct Backend::Impl {
       if ((words[0] & 3) != 2) continue;
       uint32_t dim;
       uint32_t descriptor;
-      uint32_t mix = words[0] * 0x9E3779B1u;
+      uint32_t source = 0;
+      if (sources) std::memcpy(&source, sources + slot * sizeof(source), sizeof(source));
+      uint32_t mix = (words[0] ^ source) * 0x9E3779B1u;
       for (int w = 1; w < 6; w++) mix = (mix ^ words[w]) * 0x9E3779B1u;
       SlotMemo& memo = slot_memo[(mix >> 20) & (kSlotMemoSize - 1)];
       if (!no_memo && memo.generation == frame_generation && std::memcmp(memo.words, words, 24) == 0 &&
+          memo.source == source && memo.mip_bias == mip_bias &&
           resolve_seen[ResolveBucket(FetchBaseAddress(words))] <= memo.filled) {
         slot_memo_hits++;
         sc[memo.dim * 32 + slot] = memo.descriptor;
@@ -6872,8 +6917,6 @@ struct Backend::Impl {
         continue;
       }
       RenderTexture* resolved_tex = nullptr;
-      uint32_t source = 0;
-      if (sources) std::memcpy(&source, sources + slot * sizeof(source), sizeof(source));
       descriptor = TextureDescriptor(list, words, &dim, &resolved_tex, f, source);
       if (descriptor == kUnavailableTexture) {
         stat_skipped++;
@@ -6898,6 +6941,8 @@ struct Backend::Impl {
         memo.sampler = sc[96 + slot];
         memo.generation = frame_generation;
         memo.filled = resolve_count;
+        memo.source = source;
+        memo.mip_bias = mip_bias;
         memo.tex = resolved_tex;
       } else if (!dumping) {
         memo.generation = 0;  // a per-call view: never reused
@@ -6914,13 +6959,13 @@ struct Backend::Impl {
       bm->tex = slot_tex;
       bm->tex_mask = slot_tex_mask;
       bm->frame_block = sc;
-      std::memcpy(bm->key.data(), key, key_size);
+      std::memcpy(bm->key.data(), key.data(), key_size);
       bm->key_size = key_size;
       bm->generation = slot_generation;
       bm_hit = bm;
     }
     // The next draw with the same fetch offset takes its slots from that entry (no copy of its own).
-    if (bm_hit) fetch_cache = {bm_hit, bm_hit->hash, d.fetch, tex_mask, true};
+    if (bm_hit) fetch_cache = {bm_hit, bm_hit->hash, d.fetch, d.texture_sources, tex_mask, true};
     prof.Mark(prof.fetch);
 
     // Shared constant words 128-159, from the registers and the targets.
@@ -9397,7 +9442,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   const int scaleIndex = taa_preset >= 32 ? 1 : ultraFallback ? 16 : taa_preset >= 16 ? 16 + (taa_preset & 3) : taa_preset;
   s.taa.scene_scale = !s.taa.active   ? s.rs
                       : kTaaScale[scaleIndex] == 0.0f ? std::min(1.0f, s.rs)
-                                        : std::max(1.0f, std::round(kTaaScale[scaleIndex] * s.rs * 16.0f)) / 16.0f;
+                                        : std::max(1.0f / 16.0f, std::round(kTaaScale[scaleIndex] * s.rs * 16.0f) / 16.0f);
   s.taa.camera = false;
   s.cam_votes_n = 0;
   s.taa.has_view_inverse = false;
@@ -9554,7 +9599,10 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   s.EndActiveQuery(list);  // a query is ended in the command list it began in
   s.FlushWritebacks(list);
   const double end_ms = ms_since(end_start);
-  if (const double total = ms_since(exec_start); total > 10.0) {
+  // 10 ms logged every open-world frame (record is ~13 ms at 3200 draws) and the hitch path
+  // then logged every frame once presents slipped past 25 ms: the log storm stretched record
+  // further. 25 ms matches the desktop hitch threshold.
+  if (const double total = ms_since(exec_start); total > 25.0) {
     std::string what = "none";
     if (slowest < f.commands.size()) {
       const auto& c = f.commands[slowest];
@@ -9707,8 +9755,9 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
     ResolvedTexture* r = s.LatestResolved(FetchBaseAddress(w) & 0x1FFFFFFF, false, (w[2] & 0x1FFF) + 1,
                                           ((w[2] >> 13) & 0x1FFF) + 1);
     if (f.index % 150 == 0 && r)
-      REXLOG_INFO("[native] present {:08X}: {}x{} format {} descriptor {}", FetchBaseAddress(w), r->width,
-                  r->height, uint32_t(r->format), r->descriptor);
+      REXLOG_INFO("[native] present {:08X}: {}x{} format {} descriptor {} (rendered {}x{})", FetchBaseAddress(w),
+                  r->width, r->height, uint32_t(r->format), r->descriptor, s.Sz(r->width, r->scale),
+                  s.Sz(r->height, r->scale));
     if (!r) break;
     s.Transition(list, r->texture.get(), RenderTextureLayout::SHADER_READ);
     if (s.dumping) {

@@ -496,13 +496,38 @@ static void VisitVertexRanges(const StreamBinding (&streams)[kMaxStreams], uint3
   }
 }
 
+uint32_t CaptureSample(const uint8_t* p, uint32_t size) {
+  uint32_t h = 2166136261u ^ size;
+  if (!p) return h;
+  // Same sixteen windows as the short path. Gather full lanes before hashing
+  // so independent loads can overlap instead of feeding a byte-at-a-time chain.
+  if (size >= 256) {
+    alignas(16) uint8_t sample[256];
+    for (uint32_t k = 0; k < 16; ++k)
+      std::memcpy(sample + 16 * k, p + uint64_t(size) * k / 16, 16);
+    return uint32_t(XXH64(sample, sizeof(sample), size));
+  }
+  for (uint32_t k = 0; k < 16; k++) {
+    const uint32_t at = uint32_t(uint64_t(size) * k / 16);
+    for (uint32_t b = 0; b < 16 && at + b < size; b++) h = (h ^ p[at + b]) * 16777619u;
+  }
+  return h;
+}
+
 static uint64_t SampleGeometry(uint32_t address, uint32_t size, bool check_readable = false) {
   if (!address || address >= kGuestPhysicalBytes || !size || size > kGuestPhysicalBytes - address) return 0;
   const uint8_t* src = REX_KERNEL_MEMORY()->TranslatePhysical(address);
   if (!src) return 0;
   const uint32_t width = std::min(size, 16u);
   const uint32_t windows = std::min(16u, (size + width - 1) / width);
-  uint8_t sample[16 * 16];
+  alignas(16) uint8_t sample[16 * 16];
+  // Fixed-size copies and a constant divisor on the normal mesh/texture path.
+  // Leave the guarded reads for potentially relocated allocations below.
+  if (!check_readable && windows == 16) {
+    for (uint32_t i = 0; i < 16; ++i)
+      std::memcpy(sample + 16 * i, src + uint64_t(size - 16) * i / 15, 16);
+    return XXH64(sample, sizeof(sample), size) | 1;
+  }
   for (uint32_t i = 0; i < windows; i++) {
     const uint32_t offset = windows == 1 ? 0 : uint32_t(uint64_t(size - width) * i / (windows - 1));
     if (check_readable) {
@@ -646,7 +671,15 @@ static void CaptureDrawGeometry(DrawCommand& d) {
 // Only intervene when that binding changed and the same resource now points elsewhere.
 static DrawBufferMove FollowGeometrySource(const GeometrySource& source, uint32_t& address, uint32_t offset,
                                            uint32_t size, uint32_t allocation_size, bool vertex) {
-  if (!source.sample || SampleGeometry(address + offset, size) == source.sample) return DrawBufferMove::kUnchanged;
+  if (!source.sample) return DrawBufferMove::kUnchanged;
+  // A move requires both a different binding and different data. For resident
+  // headers check the binding first, avoiding scattered reads of mesh data.
+  const auto* binding = Guest(source.resource) + kResourceHeader;
+  if (GuestPhysicalReadable(binding, sizeof(uint32_t))) {
+    const uint32_t raw = be32(binding);
+    if (raw && GuestPhysical(vertex ? raw & ~3u : raw) == address) return DrawBufferMove::kUnchanged;
+  }
+  if (SampleGeometry(address + offset, size) == source.sample) return DrawBufferMove::kUnchanged;
   uint8_t header[kResourceHeader + 8];
   if (!SafeReadMemory(header, Guest(source.resource), sizeof(header)) ||
       (be32(header) & kResourceCommonMask) != source.common || be32(header + 16) != source.identifier ||

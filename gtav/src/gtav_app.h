@@ -65,6 +65,20 @@ class GtavApp : public rex::ReXApp {
     // it again when it starts.
     gtav::native::menu::LoadSettings();
     gtav::native::controls::Load();  // key bindings, mouse options, controller remap (controls.ini)
+    // Native presents its own Metal window. The SDK presenter on the hidden runtime window
+    // still called MoltenVK nextDrawable every frame and held the GPU and the event thread.
+    // Shadow mode keeps it: that path still shows the emulated picture in the SDK window.
+    if (rex::cvar::GetFlagByName("gtav_native") == "on") {
+      rex::cvar::SetFlagByName("window_presenter", "false");
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+      // The emulated command processor wakes for every kick even though Metal draws
+      // the frame. Let it sleep on the write pointer instead of polling 500 times.
+      if (rex::cvar::GetFlagSource("gpu_idle_spins") == rex::cvar::Source::kDefault)
+        rex::cvar::SetFlagByName("gpu_idle_spins", "8");
+      if (rex::cvar::GetFlagSource("gtav_native_early_fence") == rex::cvar::Source::kDefault)
+        rex::cvar::SetFlagByName("gtav_native_early_fence", "true");
+#endif
+    }
     config.input_factory = [](bool tool_mode) -> std::unique_ptr<rex::system::IInputSystem> {
       auto input = rex::input::CreateDefaultInputSystem(tool_mode);
       if (!tool_mode) input->AddDriver(gtav::native::touch::CreateDriver());

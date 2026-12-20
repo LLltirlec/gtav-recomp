@@ -57,15 +57,7 @@ struct TextureSource {
 // A small fingerprint of a buffer (16 runs of 16 bytes), taken at the D3D call and again when the
 // renderer is about to replace a buffer that had been stable: unequal means the game rewrote that
 // memory after issuing the draw (ValidateBuffer).
-inline uint32_t CaptureSample(const uint8_t* p, uint32_t size) {
-  uint32_t h = 2166136261u ^ size;
-  if (!p) return h;
-  for (uint32_t k = 0; k < 16; k++) {
-    const uint32_t at = uint32_t(uint64_t(size) * k / 16);
-    for (uint32_t b = 0; b < 16 && at + b < size; b++) h = (h ^ p[at + b]) * 16777619u;
-  }
-  return h;
-}
+uint32_t CaptureSample(const uint8_t* p, uint32_t size);
 
 enum class CommandKind : uint8_t { kDraw, kClear, kResolve, kQuery };
 

@@ -102,7 +102,7 @@ constexpr const char* kSettings[] = {
     "gtav_touch_scale",
     "gtav_native_record_workers",
     "gtav_native_render_scale",
-#if GTAV_MENU_PHONE
+#if GTAV_MENU_PHONE || defined(__APPLE__)
     "gtav_native_cube_every",
 #endif
 #if !GTAV_MENU_PHONE
@@ -660,8 +660,8 @@ void Build(uint32_t fps, double frame_ms, const FrameSizes& sizes) {
 #endif
   auto pacing = [&] {
     check(GTAV_MENU_PHONE ? "30 fps in vehicles" : "Adaptive vehicle FPS (Xbox handling)", "gtav_vehicle_30fps",
-          "Driving and flying are tuned for the Xbox's 30 fps: above it steering and handling get too fast.\n"
-          "On: vehicles run at 30 fps, on foot the limit above applies.");
+          "Driving and flying can run too fast near 60 fps. Limit the vehicle frame rate to avoid this range.\n"
+          "The game FPS limit still applies on foot.");
     check("VSync", "gtav_native_vsync", "Wait for the display refresh: no tearing, fps capped at the refresh rate.");
     if (!GTAV_MENU_PHONE) ImGui::SameLine(230.f * g_scale);
     check("FPS counter", "gtav_native_fps", "Frames per second in the top-left corner.");
@@ -683,7 +683,7 @@ void Build(uint32_t fps, double frame_ms, const FrameSizes& sizes) {
         ImGui::SetTooltip("On: the emulated GPU trails the game by 2 ms instead of 6 (about 20%% more fps).\n"
                           "Off: the tested setting; with On, watch foliage and distant meshes while driving.");
     }
-#if GTAV_MENU_PHONE
+#if GTAV_MENU_PHONE || defined(__APPLE__)
     {
       // --gtav_native_cube_every: the reflection cube (6 faces, ~345 draws a frame) redrawn every
       // second frame. S23 FE, heat-capped, same-run A/B: +2-5% fps, GPU -1.0 to -1.7 ms a frame.
@@ -693,7 +693,7 @@ void Build(uint32_t fps, double frame_ms, const FrameSizes& sizes) {
         changed = true;
       }
       if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("On: reflections on cars and wet roads update at half the frame rate (2-5%% more fps).");
+        ImGui::SetTooltip("On: reflections on cars and wet roads update at half the frame rate.");
     }
 #endif
     {

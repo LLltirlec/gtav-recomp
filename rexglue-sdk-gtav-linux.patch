@@ -2272,7 +2272,7 @@ index 5e0a932..cd75b74 100644
  
  bool& seh_active() {
 diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
-index 9ac8d15..4f692bc 100644
+index 9ac8d15..414854a 100644
 --- a/src/core/threading_posix.cpp
 +++ b/src/core/threading_posix.cpp
 @@ -41,15 +41,18 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
@@ -2486,7 +2486,23 @@ index 9ac8d15..4f692bc 100644
      }
      if (is_current_thread) {
        pthread_exit(reinterpret_cast<void*>(exit_code));
-@@ -1405,6 +1452,30 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
+@@ -1106,8 +1153,15 @@ std::chrono::milliseconds ComputeAlertableWaitTimeout(
+   if (deadline == std::chrono::steady_clock::time_point::max()) {
+     return kAlertablePollSlice;
+   }
++#if REX_PLATFORM_MAC
++  // Truncating a positive sub-millisecond remainder turns every 1 ms GPU
++  // event wait into a busy loop. Keep the wait interruptible by the event.
++  auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
++      deadline - std::chrono::steady_clock::now());
++#else
+   auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+       deadline - std::chrono::steady_clock::now());
++#endif
+   if (remaining <= std::chrono::milliseconds::zero()) {
+     return std::chrono::milliseconds::zero();
+   }
+@@ -1405,6 +1459,30 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
    }
  #endif
    set_current_thread_name("");
@@ -2517,7 +2533,7 @@ index 9ac8d15..4f692bc 100644
  
    auto start_data = static_cast<ThreadStartData*>(parameter);
    assert_not_null(start_data);
-@@ -1449,6 +1520,7 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
+@@ -1449,6 +1527,7 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
      thread->handle_.exit_code_ = 0;
      thread->handle_.signaled_ = true;
      thread->handle_.cond_.notify_all();

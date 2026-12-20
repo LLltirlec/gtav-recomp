@@ -27,6 +27,7 @@
 #include <SDL3/SDL.h>
 #if defined(__APPLE__)
 #include <CoreGraphics/CoreGraphics.h>
+extern "C" double CACurrentMediaTime(void);
 #endif
 #endif
 
@@ -111,7 +112,7 @@ REXCVAR_DEFINE_INT32(gtav_native_record_pad_ms, 0, "GTAV",
                      "Test: the render thread sleeps this long inside every frame's recording (does the frame "
                      "time follow the recording time? A/B it against 0)");
 REXCVAR_DEFINE_BOOL(gtav_native_early_fence, false, "GTAV",
-                    "Test: tell the capture a frame's guest memory has been read as soon as the frame is "
+                    "Tell the capture a frame's guest memory has been read as soon as the frame is "
                     "recorded, before its copy into the window is prepared (the guest GPU thread waits for "
                     "that at fences with --gtav_native_fence_wait)");
 REXCVAR_DEFINE_BOOL(gtav_native_load_clears, GTAV_LOAD_CLEARS_DEFAULT, "GTAV",
@@ -1739,7 +1740,8 @@ class Renderer {
 
   // AMD FSR or MetalFX frame generation: before the game's frame, the frame
   // between it and the previous one goes to the window, in a command list and present of its own.
-  bool PresentGenerated(uint32_t slot, plume::RenderTexture* front, ImDrawData* menu_data) {
+  bool PresentGenerated(uint32_t slot, plume::RenderTexture* front, ImDrawData* menu_data, double gen_slot = 0,
+                        double real_slot = 0) {
     auto now = std::chrono::steady_clock::now();
     float dt = framegen_last_.time_since_epoch().count()
                    ? float(std::chrono::duration<double>(now - framegen_last_).count())
@@ -1752,7 +1754,7 @@ class Renderer {
     plume::RenderCommandList* list = commands.get();
     list->begin();
     plume::RenderTexture* generated = nullptr;
-    const uint32_t descriptor = backend_.FrameGen(list, front, dt, &generated);
+    uint32_t descriptor = backend_.FrameGen(list, front, dt, &generated);
     generated_descriptor_ = descriptor;
     generated_texture_ = generated;
     // Every 10 s: how many of the game's frames got a generated one before them, for the log.
@@ -1788,6 +1790,14 @@ class Renderer {
         list->begin();
       }
     }
+#ifdef __APPLE__
+    // Skip the midpoint only when even the real frame's slot is gone; otherwise show it
+    // as soon as it is ready so a late optical-flow pass does not drop the display to 30 fps.
+    if (descriptor && gen_slot > 0 && CACurrentMediaTime() > gen_slot - 0.002) {
+      if (real_slot > 0 && CACurrentMediaTime() > real_slot - 0.004) descriptor = 0;
+      else gen_slot = 0;
+    }
+#endif
     if (descriptor) {
       std::lock_guard lock(present_mutex_);
       acquired = swapchain_->acquireTexture(nullptr, &image);
@@ -1810,13 +1820,20 @@ class Renderer {
                    plume::RenderTextureBarrier(target, plume::RenderTextureLayout::PRESENT));
     list->end();
     plume::RenderCommandSemaphore* signal = release_[image].get();
-    submitter_.Push([this, list, ready, signal, image] {
+    submitter_.Push([this, list, ready, signal, image
+#ifdef __APPLE__
+                     , gen_slot
+#endif
+    ] {
       plume::RenderCommandSemaphore* wait = ready;
       plume::RenderCommandSemaphore* sg = signal;
       const plume::RenderCommandList* l = list;
       queue_cmd_->executeCommandLists(&l, 1, wait ? &wait : nullptr, wait ? 1 : 0, &sg, 1, nullptr);
       std::lock_guard lock(present_mutex_);
       Pace(true);
+#ifdef __APPLE__
+      if (gen_slot > 0) swapchain_->setPresentAtTime(gen_slot);
+#endif
       swapchain_->present(image, &sg, 1);
     });
     fps_frames_++;
@@ -1838,6 +1855,25 @@ class Renderer {
 #endif
   }
 
+  bool FgGridActive() const {
+    return g_metal && REXCVAR_GET(gtav_native_metal_pacing) && REXCVAR_GET(gtav_native_fsr_framegen);
+  }
+
+  // Next refresh slot for AMD frame generation. Generated and real frames take consecutive slots
+  // so a missed midpoint cannot stretch the game frame from 33 ms to 50 ms (20 fps, slow-mo look).
+  double TakeFgSlot() {
+#ifdef __APPLE__
+    const double refresh = 1.0 / double(DisplayRefresh());
+    const double now = CACurrentMediaTime();
+    if (fg_present_at_ <= 0.0 || fg_present_at_ < now + 0.001) fg_present_at_ = now + refresh;
+    const double slot = fg_present_at_;
+    fg_present_at_ += refresh;
+    return slot;
+#else
+    return 0.0;
+#endif
+  }
+
   // Frame pacing (--gtav_native_metal_pacing): presents at least one frame interval apart (the
   // limit's, half of it with frame generation: 30 fps shown as 60). Under present_mutex_.
   void Pace(bool framegen) {
@@ -1848,16 +1884,25 @@ class Renderer {
     const int32_t half_refresh = DisplayRefresh() / 2;
     const int32_t rate = framegen ? (limit > 0 ? std::min(limit, std::max(half_refresh, 30)) : std::max(half_refresh, 30))
                                   : (limit > 0 ? limit : 0);
-    const double duration =
-        rate > 0 && REXCVAR_GET(gtav_native_metal_pacing) ? 1.0 / (rate * (framegen ? 2 : 1)) - 0.001 : 0.0;
+    const bool grid = framegen && FgGridActive();
+    // The guest already paces real frames. At the display rate an additional
+    // drawable minimum forces VSync even when disabled and can miss a refresh.
+    // Use Metal's minimum only for slower, evenly divisible rates or generation.
+    const bool whole_refreshes = rate > 0 && (framegen || (rate < DisplayRefresh() && DisplayRefresh() % rate == 0));
+    const double duration = !grid && whole_refreshes && REXCVAR_GET(gtav_native_metal_pacing)
+                                ? 1.0 / (rate * (framegen ? 2 : 1)) - 0.001
+                                : 0.0;
 #ifdef __APPLE__
-    fsr_source_rate.store(framegen && duration > 0 && REXCVAR_GET(gtav_native_fsr_framegen) ? rate : 0,
+    fsr_source_rate.store(framegen && (grid || duration > 0) && REXCVAR_GET(gtav_native_fsr_framegen) ? rate : 0,
                           std::memory_order_relaxed);
+    if (!grid) swapchain_->setPresentAtTime(0);
 #endif
     if (duration != present_minimum_) {
       present_minimum_ = duration;
       swapchain_->setPresentMinimumDuration(duration);
-      swapchain_->setVsyncEnabled(duration > 0 || vsync_);  // the duration counts refreshes
+      swapchain_->setVsyncEnabled(grid || duration > 0 || vsync_);  // the duration counts refreshes
+    } else if (grid) {
+      swapchain_->setVsyncEnabled(true);
     }
   }
 
@@ -2099,8 +2144,21 @@ class Renderer {
       menu_data = menu::Frame(mw, mh, fps_value_, frame_ms, PendingShaders() + backend_.Preparing(), sizes);
     }
     generated_descriptor_ = 0;
+    const bool fg_grid = FgGridActive();
+#ifdef __APPLE__
+    double gen_slot = 0, real_slot = 0;
+    if (fg_grid) {
+      gen_slot = TakeFgSlot();
+      real_slot = TakeFgSlot();
+    }
+#endif
     const bool framegen = backend_ok_ && backend_.PrepareFrameGen() && front &&
-                          PresentGenerated(slot, front, menu_data);
+                          PresentGenerated(slot, front, menu_data
+#ifdef __APPLE__
+                                           , gen_slot, real_slot
+#endif
+                          );
+    const bool pace_fg = framegen || fg_grid;
     if (framegen && REXCVAR_GET(gtav_native_fsr_framegen) && metalfx::FsrDebugView()) {
       // Keep the diagnostic grid visible across both refreshes.
       front = generated_texture_;
@@ -2239,13 +2297,20 @@ class Renderer {
     plume::RenderCommandSemaphore* wait = acquires_[slot].get();
     plume::RenderCommandSemaphore* signal = release_[image].get();
     plume::RenderCommandFence* fence = fences_[slot].get();
-    submitter_.Push([this, lists, wait, signal, fence, image, framegen] {
+    submitter_.Push([this, lists, wait, signal, fence, image, pace_fg
+#ifdef __APPLE__
+                     , real_slot
+#endif
+    ] {
       plume::RenderCommandSemaphore* w = wait;
       plume::RenderCommandSemaphore* sg = signal;
       const plume::RenderCommandList* l = lists;
       queue_cmd_->executeCommandLists(&l, 1, w ? &w : nullptr, w ? 1 : 0, &sg, 1, fence);
       std::lock_guard lock(present_mutex_);
-      Pace(framegen);
+      Pace(pace_fg);
+#ifdef __APPLE__
+      if (real_slot > 0) swapchain_->setPresentAtTime(real_slot);
+#endif
       const bool presented = swapchain_->present(image, &sg, 1);
 #if !defined(__ANDROID__)
       if (!presented) swap_stale_reason_ = "present";
@@ -2315,12 +2380,21 @@ class Renderer {
     if (backend_ok_ && !backend_.SlowReport().empty())
       REXLOG_INFO("[native] slow record at guest frame {}: {}", frame.index, backend_.SlowReport());
     if (interval > kHitchMs && backend_ok_) {
-      auto st = backend_.LastStats();
-      REXLOG_INFO("[native] hitch {:.1f} ms at guest frame {}: record {:.1f} ms, wait {:.1f} ms, {} new pipelines, "
-                  "{} textures, {} draws (misses: shaders {:.1f} pipelines {:.1f} textures {:.1f} ms; resolves {:.1f} ms)",
-                  interval, frame.index, ms(record_end - record_start), ms(wait_end - wait_start),
-                  st.pipelines_created, st.textures, st.draws, st.shader_ms, st.pipeline_ms, st.texture_ms,
-                  st.resolve_ms);
+      // A sustained dip below 40 fps used to write one hitch line per frame and stretch record.
+      static uint64_t last_hitch_log = 0;
+      static uint32_t hitch_skipped = 0;
+      if (frame.index >= last_hitch_log + 30) {
+        auto st = backend_.LastStats();
+        REXLOG_INFO("[native] hitch {:.1f} ms at guest frame {}: record {:.1f} ms, wait {:.1f} ms, {} new pipelines, "
+                    "{} textures, {} draws (misses: shaders {:.1f} pipelines {:.1f} textures {:.1f} ms; resolves {:.1f} ms){}",
+                    interval, frame.index, ms(record_end - record_start), ms(wait_end - wait_start),
+                    st.pipelines_created, st.textures, st.draws, st.shader_ms, st.pipeline_ms, st.texture_ms,
+                    st.resolve_ms, hitch_skipped ? fmt::format("; {} more since the last hitch log", hitch_skipped) : "");
+        last_hitch_log = frame.index;
+        hitch_skipped = 0;
+      } else {
+        hitch_skipped++;
+      }
     }
     timing_.acquire_sum += ms(acquire_end - main_submit_end);
     timing_.submit_sum += ms(submit_end - record_end);
@@ -2859,6 +2933,7 @@ class Renderer {
   std::unique_ptr<plume::RenderCommandQueue> queue_cmd_;
   std::unique_ptr<plume::RenderSwapChain> swapchain_;
   double present_minimum_ = 0;  // seconds last set on the swap chain (--gtav_native_metal_pacing)
+  double fg_present_at_ = 0;    // next CACurrentMediaTime slot for AMD frame generation
   // Two list pairs per slot, used in turn: when a slot's fence has passed, the pair its frame used
   // is reset on resetter_ while the new frame records into the other pair (reset there last
   // time). vkResetCommandBuffer of a whole frame was ~4% of the render thread on the S23 FE.
