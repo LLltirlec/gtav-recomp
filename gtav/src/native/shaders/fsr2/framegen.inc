@@ -78,7 +78,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    int2 _pad2;
+    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
 };
 
 struct type_RWStructuredBuffer_uint
@@ -337,7 +337,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    int2 _pad2;
+    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
 };
 
 struct type_RWStructuredBuffer_uint
@@ -456,7 +456,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    int2 _pad2;
+    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
 };
 
 struct type_RWStructuredBuffer_uint
@@ -796,7 +796,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    int2 _pad2;
+    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
 };
 
 struct type_StructuredBuffer_uint
@@ -993,7 +993,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    int2 _pad2;
+    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
 };
 
 struct type_RWStructuredBuffer_uint
@@ -1387,7 +1387,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    int2 _pad2;
+    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
 };
 
 struct type_StructuredBuffer_uint
@@ -1664,7 +1664,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    int2 _pad2;
+    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
 };
 
 struct type_StructuredBuffer_uint
@@ -1808,7 +1808,7 @@ kernel void CS(const device type_StructuredBuffer_uint& r_game_motion_vector_fie
                 _367 = _311;
             }
             float2 _375 = float2(fast::clamp(r_disocclusion_mask.sample(s_LinearClamp, (_143 * (_152 / float2(cbFI.maxRenderSize))), level(0.0)).xy, float2(0.0), float2(1.0)) == float2(1.0));
-            float2 _379 = ((_149 + (_257 * _158)) * _148) - float2(0.5);
+            float2 _379 = ((_149 + (_257 * _158)) * _148) - float2(0.5) + cbFI.prevJitter;
             float2 _380 = floor(_379);
             int2 _381 = int2(_380);
             float2 _382 = _379 - _380;
@@ -1841,7 +1841,7 @@ kernel void CS(const device type_StructuredBuffer_uint& r_game_motion_vector_fie
                 }
             }
             float3 _436 = select(float3(0.0), _393 / float3(_396), bool3(_396 != 0.0));
-            float2 _441 = ((_149 + ((-_257) * _158)) * _148) - float2(0.5);
+            float2 _441 = ((_149 + ((-_257) * _158)) * _148) - float2(0.5) + cbFI.fJitter;
             float2 _442 = floor(_441);
             int2 _443 = int2(_442);
             float2 _444 = _441 - _442;
@@ -1874,7 +1874,7 @@ kernel void CS(const device type_StructuredBuffer_uint& r_game_motion_vector_fie
                 }
             }
             float3 _498 = select(float3(0.0), _455 / float3(_458), bool3(_458 != 0.0));
-            float2 _502 = ((_149 + (_367 * _158)) * _148) - float2(0.5);
+            float2 _502 = ((_149 + (_367 * _158)) * _148) - float2(0.5) + cbFI.prevJitter;
             float2 _503 = floor(_502);
             int2 _504 = int2(_503);
             float2 _505 = _502 - _503;
@@ -1907,7 +1907,7 @@ kernel void CS(const device type_StructuredBuffer_uint& r_game_motion_vector_fie
                 }
             }
             float3 _559 = select(float3(0.0), _516 / float3(_519), bool3(_519 != 0.0));
-            float2 _564 = ((_149 + ((-_367) * _158)) * _148) - float2(0.5);
+            float2 _564 = ((_149 + ((-_367) * _158)) * _148) - float2(0.5) + cbFI.fJitter;
             float2 _565 = floor(_564);
             int2 _566 = int2(_565);
             float2 _567 = _564 - _565;
@@ -2012,7 +2012,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    int2 _pad2;
+    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
 };
 
 struct type_Reduction
@@ -2225,7 +2225,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    int2 _pad2;
+    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
 };
 
 constant float3 _88 = {};

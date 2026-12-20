@@ -49,7 +49,8 @@ struct Constants {
   float luminance[2], tanHalf;
   int pad;
   float jitter[2], motionScale[2];
-  int colorBase[2], padding[2];
+  int colorBase[2];
+  float prevJitter[2];  // previous frame's render-pixel jitter (the interpolate pass unjitters it)
 };
 static_assert(sizeof(Constants) == 192);
 struct FlowConstants {
@@ -200,7 +201,8 @@ bool FsrInterpolate(plume::RenderCommandList* list, const InterpolateInputs& in)
     float q = in.near_plane / (in.far_plane - in.near_plane);
     Constants c{{w,h},{ow,oh},{1.f/ow,1.f/oh},in.near_plane,in.far_plane,{ow,oh},0,0,
                 {-q,q*in.far_plane,tx,ty},in.delta_time*1000.f,1,{1,1},{1.f/r->flowW,1.f/r->flowH},8,0,
-                {w,h},1,1,{},{ow,oh},{},0,{0,1},tx,0,{in.jitter_x,in.jitter_y},{1.f/w,1.f/h},{},{}};
+                {w,h},1,1,{},{ow,oh},{},0,{0,1},tx,0,{in.jitter_x,in.jitter_y},{1.f/w,1.f/h},{},
+                {in.prev_jitter_x,in.prev_jitter_y}};
     auto begin = [&](Pass pass) {
       auto enc = [cb computeCommandEncoder];
       [enc setComputePipelineState:s.pipelines[pass]];
