@@ -12,28 +12,7 @@ namespace gtav::native::metalfx {
 namespace {
 #include "shaders/fsr2/framegen.inc"
 
-// Pack the two luma planes into RG. Optical flow runs at a reduced resolution,
-// independent of the scene upscaler. The game presents SDR before Auto HDR.
-constexpr char prepareLuma[] = R"FSR(
-#include <metal_stdlib>
-using namespace metal;
-kernel void CS(texture2d<float> current [[texture(0)]], texture2d<float> previous [[texture(1)]],
-               texture2d<float, access::write> dst [[texture(2)]], uint2 p [[thread_position_in_grid]]) {
-    constexpr sampler linear(coord::normalized, filter::linear, address::clamp_to_edge);
-    float2 size(dst.get_width(), dst.get_height());
-    float2 pos = (float2(p) + 0.5f) / size;
-    float3 weights = float3(0.2126f, 0.7152f, 0.0722f);
-    float2 luma = 0;
-    int count = current.get_width() >= 4 * dst.get_width() ? 4 : 1;
-    for (int i = 0; i < count; ++i) {
-        float2 offset = count == 1 ? float2(0) : (float2(i & 1, i >> 1) - 0.5f) * 0.5f;
-        float2 uv = pos + offset / size;
-        luma += float2(dot(current.sample(linear, uv).rgb, weights),
-                       dot(previous.sample(linear, uv).rgb, weights));
-    }
-    dst.write(float4(luma / float(count), 0, 0), p);
-}
-)FSR";
+#include "shaders/fsr2/framegen_prepare.inc"
 
 struct Constants {
   int render[2], display[2];
@@ -49,8 +28,7 @@ struct Constants {
   float luminance[2], tanHalf;
   int pad;
   float jitter[2], motionScale[2];
-  int colorBase[2];
-  float prevJitter[2];  // previous frame's render-pixel jitter (the interpolate pass unjitters it)
+  int colorBase[2], padding[2];
 };
 static_assert(sizeof(Constants) == 192);
 struct FlowConstants {
@@ -64,7 +42,7 @@ using Buffer = id<MTLBuffer>;
 constexpr int kFlowLevels = 4;
 constexpr int kMaxMips = 11;
 enum Pass { Dilate, Reproject, GameField, GamePyramid, FlowField, Disocclusion, InterpolateFrame,
-            ColorPyramid, Fill, Search, Filter, Scale, Luma, DebugView, PassCount };
+            ColorPyramid, Fill, Search, Filter, Scale, Luma, Refine, DebugView, PassCount };
 
 Texture MakeTexture(id<MTLDevice> device, MTLPixelFormat format, int w, int h, int levels = 1) {
   auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
@@ -92,7 +70,7 @@ struct Pyramid {
 
 struct Resources {
   int w, h, ow, oh, flowW, flowH;
-  Texture vectors, depth, mask, interpolated;
+  Texture vectors, depth, mask, interpolated, correction;
   Buffer previousZ, halfwayZ, gameX, gameY, flowX, flowY;
   Pyramid games, colors, luma;
   Texture prediction[kFlowLevels], search[kFlowLevels], filtered[kFlowLevels];
@@ -106,13 +84,14 @@ struct Resources {
     auto field = [&](int x, int y) {
       return [gpu newBufferWithLength:size_t(x)*y*4 options:MTLResourceStorageModePrivate];
     };
+    correction = MakeTexture(gpu, MTLPixelFormatRGBA16Float, (ow+7)/8, (oh+7)/8);
     vectors = MakeTexture(gpu, MTLPixelFormatRG16Float, w, h);
     depth = MakeTexture(gpu, MTLPixelFormatR32Float, w, h);
     mask = MakeTexture(gpu, MTLPixelFormatRG8Unorm, w, h);
     interpolated = MakeTexture(gpu, MTLPixelFormatRGBA16Float, ow, oh);
     previousZ = field(w,h); halfwayZ = field(w,h);
     gameX = field(w,h); gameY = field(w,h);
-    if (!vectors || !depth || !mask || !interpolated || !previousZ || !halfwayZ || !gameX || !gameY) return false;
+    if (!correction || !vectors || !depth || !mask || !interpolated || !previousZ || !halfwayZ || !gameX || !gameY) return false;
     if (!games.init(gpu, MTLPixelFormatRGBA16Float, w/2, h/2, 11) ||
         !colors.init(gpu, MTLPixelFormatRGBA16Float, ow/2, oh/2, 10) ||
         !luma.init(gpu, MTLPixelFormatRG8Unorm, flowW, flowH, kFlowLevels)) return false;
@@ -138,7 +117,7 @@ struct State {
     const char* sources[PassCount] = {reconstruct_and_dilate, reconstruct_previous_depth, game_motion_vector_field,
         compute_game_vector_field_inpainting_pyramid, optical_flow_vector_field, disocclusion_mask,
         interpolate, compute_inpainting_pyramid, inpainting, compute_optical_flow_advanced,
-        filter_optical_flow, scale_optical_flow_advanced, prepareLuma, debug_view};
+        filter_optical_flow, scale_optical_flow_advanced, prepareLuma, refineMotion, debug_view};
     for (int i = 0; i < PassCount; ++i) {
       if (i == DebugView && !FsrDebugView()) continue;
       NSError* error = nil;
@@ -203,8 +182,7 @@ bool FsrInterpolate(plume::RenderCommandList* list, const InterpolateInputs& in)
     float q = in.near_plane / (in.far_plane - in.near_plane);
     Constants c{{w,h},{ow,oh},{1.f/ow,1.f/oh},in.near_plane,in.far_plane,{ow,oh},0,0,
                 {-q,q*in.far_plane,tx,ty},in.delta_time*1000.f,1,{1,1},{1.f/r->flowW,1.f/r->flowH},8,0,
-                {w,h},1,1,{},{ow,oh},{},0,{0,1},tx,0,{in.jitter_x,in.jitter_y},{1.f/w,1.f/h},{},
-                {in.prev_jitter_x,in.prev_jitter_y}};
+                {w,h},1,1,{},{ow,oh},{},0,{0,1},tx,0,{in.jitter_x,in.jitter_y},{1.f/w,1.f/h},{},{}};
     auto begin = [&](Pass pass) {
       auto enc = [cb computeCommandEncoder];
       [enc setComputePipelineState:s.pipelines[pass]];
@@ -253,7 +231,13 @@ bool FsrInterpolate(plume::RenderCommandList* list, const InterpolateInputs& in)
       [enc endEncoding];
     }
 
+    enc = begin(Refine);
+    [enc setTexture:color atIndex:0]; [enc setTexture:prev atIndex:1];
+    [enc setTexture:motion atIndex:2]; [enc setTexture:r->correction atIndex:3];
+    dispatch(enc,r->correction.width,r->correction.height);
+
     enc = begin(Dilate);
+    [enc setTexture:r->correction atIndex:2];
     [enc setTexture:motion atIndex:0]; [enc setTexture:depth atIndex:1];
     [enc setBuffer:r->previousZ offset:0 atIndex:12];
     [enc setTexture:r->vectors atIndex:13]; [enc setTexture:r->depth atIndex:14];
@@ -310,6 +294,7 @@ bool FsrInterpolate(plume::RenderCommandList* list, const InterpolateInputs& in)
     [enc setBuffer:r->flowX offset:0 atIndex:2]; [enc setBuffer:r->flowY offset:0 atIndex:3];
     [enc setTexture:prev atIndex:4]; [enc setTexture:color atIndex:5]; [enc setTexture:r->mask atIndex:6];
     [enc setTexture:r->games.texture atIndex:7]; [enc setBytes:counters length:sizeof(counters) atIndex:8];
+    [enc setTexture:r->vectors atIndex:9];
     [enc setTexture:r->interpolated atIndex:12];
     dispatch(enc,ow,oh);
     reduce(ColorPyramid,r->colors);

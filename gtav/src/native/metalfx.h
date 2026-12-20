@@ -48,9 +48,7 @@ struct InterpolateInputs {
   plume::RenderTexture* motion = nullptr;
   plume::RenderTexture* output = nullptr;  // RENDER_TARGET | UNORDERED_ACCESS
   uint32_t input_width = 0, input_height = 0;
-  float jitter_x = 0, jitter_y = 0;            // current frame's jitter; guest pixels to Apple MetalFX,
-                                              //   render pixels to AMD FSR (FsrInterpolate)
-  float prev_jitter_x = 0, prev_jitter_y = 0;  // previous frame's jitter in render pixels (AMD FSR)
+  float jitter_x = 0, jitter_y = 0;
   uint32_t frame_index = 0;  // consecutive interpolations since the last cut
   float delta_time = 1.0f / 30.0f;
   float near_plane = 0.1f, far_plane = 10000.0f, fov_degrees = 60.0f, aspect = 16.0f / 9.0f;

@@ -50,6 +50,33 @@ def prepare_fi(gpu, shaders):
     src = src.replace('FfxInt32x2 iOpticalFlowSize = (1.0f / opticalFlowScale) / FfxFloat32x2(opticalFlowBlockSize.xx);',
                       'int2 iOpticalFlowSize = (int2(round(1.0f / opticalFlowScale)) + opticalFlowBlockSize - 1) / opticalFlowBlockSize;')
     header.write_text(src)
+    # Interpolate residuals only among tiles with similar scene motion.
+    # This keeps a moving background from dragging the player along with it.
+    dilate = gpu / (prefix + '_reconstruct_dilated_velocity_and_previous_depth.h')
+    replace(dilate, 'void ReconstructAndDilate(', """
+Texture2D<float4> motionCorrection : register(t2);
+float2 RefineVector(int2 p, float2 mv) {
+    uint w, h;
+    motionCorrection.GetDimensions(w, h);
+    int2 grid = int2(w, h);
+    float2 pos = (p + 0.5f) / RenderSize() * grid - 0.5f;
+    float2 f = frac(pos);
+    float2 correction = 0;
+    float weight = 0;
+    [unroll] for (int i = 0; i < 4; ++i) {
+        int2 off = int2(i & 1, i >> 1);
+        float4 tile = motionCorrection[clamp(int2(floor(pos)) + off, 0, grid - 1)];
+        float2 dist = tile.xy - mv * DisplaySize();
+        float2 tap = lerp(1.0f - f, f, float2(off));
+        float a = tap.x * tap.y * saturate(1.0f - dot(dist, dist) / 16.0f);
+        correction += a * tile.zw;
+        weight += a;
+    }
+    return mv + correction / (max(weight, 0.5f) * DisplaySize());
+}
+void ReconstructAndDilate(""")
+    replace(dilate, 'LoadInputMotionVector(iMotionVectorPos);',
+            'RefineVector(iMotionVectorPos, LoadInputMotionVector(iMotionVectorPos));')
     field_shader = gpu / (prefix + '_game_motion_vector_field.h')
     replace(field_shader, '// pixel position in current frame', 'if (Mode == 0) { // pixel position in current frame')
     replace(field_shader, '// Update secondary vectors', 'return; }\n    FfxUInt32 uLowPriorityFactor = 0;')
@@ -66,6 +93,22 @@ def prepare_fi(gpu, shaders):
     if (fWeightSum == 0.0f) fColor = 0.0f;
 
 """ + src[end:])
+    # The midpoint scatter picks a single foreground vector for each
+    # low-res cell. Look it up again at the actual subpixel endpoint on
+    # smooth surfaces. Reject discontinuities at foreground silhouettes.
+    replace(interpolation, 'void computeInterpolatedColor(', """
+Texture2D<float2> sceneMotion : register(t9);
+void computeInterpolatedColor(""")
+    replace(interpolation, 'LoadInpaintedGameFieldMv(fUvInUpscalerOutputSpace, gameMv);', """
+    LoadInpaintedGameFieldMv(fUvInUpscalerOutputSpace, gameMv);
+    float2 pos = fUvInUpscalerOutputSpace - gameMv.fMotionVector;
+    float2 estimate = sceneMotion.SampleLevel(s_LinearClamp, pos, 0) * 0.5f;
+    float2 diff = (estimate - gameMv.fMotionVector) * DisplaySize();
+    gameMv.fMotionVector = lerp(gameMv.fMotionVector, estimate, 1.0f - smoothstep(0.04f, 1.0f, dot(diff, diff)));
+    gameMv.bNegOutside = !IsUvInside(fUvInUpscalerOutputSpace - gameMv.fMotionVector);
+    gameMv.bPosOutside = !IsUvInside(fUvInUpscalerOutputSpace + gameMv.fMotionVector);
+    gameMv.fVelocity = length(gameMv.fMotionVector);
+""")
     # Keep weights in the fourth channel of the intermediate RGBA16F surface.
     for shader in shaders.glob('ffx_frameinterpolation*pass.hlsl'):
         src = re.sub(r'^#define FFX_FRAMEINTERPOLATION_BIND_(?:SRV|UAV)_INPAINTING_MASK\s+\d+',

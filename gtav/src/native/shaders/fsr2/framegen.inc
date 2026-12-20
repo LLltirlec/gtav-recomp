@@ -78,7 +78,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
+    int2 _pad2;
 };
 
 struct type_RWStructuredBuffer_uint
@@ -86,172 +86,198 @@ struct type_RWStructuredBuffer_uint
     uint _m0[1];
 };
 
-constant spvUnsafeArray<int2, 4> _67 = spvUnsafeArray<int2, 4>({ int2(0), int2(1, 0), int2(0, 1), int2(1) });
+constant spvUnsafeArray<int2, 4> _69 = spvUnsafeArray<int2, 4>({ int2(0), int2(1, 0), int2(0, 1), int2(1) });
 
-kernel void CS(device type_RWStructuredBuffer_uint& rw_reconstructed_depth_previous_frame [[buffer(12)]], constant type_cbFI& cbFI [[buffer(20)]], texture2d<float> r_input_motion_vectors [[texture(0)]], depth2d<float> r_input_depth [[texture(1)]], texture2d<float, access::write> rw_dilated_motion_vectors [[texture(13)]], texture2d<float, access::write> rw_dilated_depth [[texture(14)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+kernel void CS(device type_RWStructuredBuffer_uint& rw_reconstructed_depth_previous_frame [[buffer(12)]], constant type_cbFI& cbFI [[buffer(20)]], texture2d<float> r_input_motion_vectors [[texture(0)]], depth2d<float> r_input_depth [[texture(1)]], texture2d<float> motionCorrection [[texture(2)]], texture2d<float, access::write> rw_dilated_motion_vectors [[texture(13)]], texture2d<float, access::write> rw_dilated_depth [[texture(14)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
 {
-    uint2 _75 = uint2(int3(gl_GlobalInvocationID).xy);
-    float4 _77 = float4(r_input_depth.read(uint2(_75), 0u));
-    float _78 = _77.x;
-    int2 _79 = int3(gl_GlobalInvocationID).xy + int2(1, 0);
-    uint2 _80 = uint2(_79);
-    float4 _81 = float4(r_input_depth.read(uint2(_80), 0u));
-    float _82 = _81.x;
-    int2 _83 = int3(gl_GlobalInvocationID).xy + int2(0, 1);
-    uint2 _84 = uint2(_83);
-    float4 _85 = float4(r_input_depth.read(uint2(_84), 0u));
-    float _86 = _85.x;
-    int2 _87 = int3(gl_GlobalInvocationID).xy + int2(0, -1);
-    uint2 _88 = uint2(_87);
-    float4 _89 = float4(r_input_depth.read(uint2(_88), 0u));
-    float _90 = _89.x;
-    int2 _91 = int3(gl_GlobalInvocationID).xy + int2(-1, 0);
-    uint2 _92 = uint2(_91);
-    float4 _93 = float4(r_input_depth.read(uint2(_92), 0u));
-    float _94 = _93.x;
-    int2 _95 = int3(gl_GlobalInvocationID).xy + int2(-1, 1);
-    uint2 _96 = uint2(_95);
-    float4 _97 = float4(r_input_depth.read(uint2(_96), 0u));
-    float _98 = _97.x;
-    int2 _99 = int3(gl_GlobalInvocationID).xy + int2(1);
-    uint2 _100 = uint2(_99);
-    float4 _101 = float4(r_input_depth.read(uint2(_100), 0u));
-    float _102 = _101.x;
-    int2 _103 = int3(gl_GlobalInvocationID).xy + int2(-1);
-    uint2 _104 = uint2(_103);
-    float4 _105 = float4(r_input_depth.read(uint2(_104), 0u));
-    float _106 = _105.x;
-    int2 _107 = int3(gl_GlobalInvocationID).xy + int2(1, -1);
-    uint2 _108 = uint2(_107);
-    float4 _109 = float4(r_input_depth.read(uint2(_108), 0u));
-    float _110 = _109.x;
-    uint2 _111 = uint2(cbFI.renderSize);
-    float _120;
-    int2 _121;
-    if (all(_80 < _111))
+    uint2 _78 = uint2(int3(gl_GlobalInvocationID).xy);
+    float4 _80 = float4(r_input_depth.read(uint2(_78), 0u));
+    float _81 = _80.x;
+    int2 _82 = int3(gl_GlobalInvocationID).xy + int2(1, 0);
+    uint2 _83 = uint2(_82);
+    float4 _84 = float4(r_input_depth.read(uint2(_83), 0u));
+    float _85 = _84.x;
+    int2 _86 = int3(gl_GlobalInvocationID).xy + int2(0, 1);
+    uint2 _87 = uint2(_86);
+    float4 _88 = float4(r_input_depth.read(uint2(_87), 0u));
+    float _89 = _88.x;
+    int2 _90 = int3(gl_GlobalInvocationID).xy + int2(0, -1);
+    uint2 _91 = uint2(_90);
+    float4 _92 = float4(r_input_depth.read(uint2(_91), 0u));
+    float _93 = _92.x;
+    int2 _94 = int3(gl_GlobalInvocationID).xy + int2(-1, 0);
+    uint2 _95 = uint2(_94);
+    float4 _96 = float4(r_input_depth.read(uint2(_95), 0u));
+    float _97 = _96.x;
+    int2 _98 = int3(gl_GlobalInvocationID).xy + int2(-1, 1);
+    uint2 _99 = uint2(_98);
+    float4 _100 = float4(r_input_depth.read(uint2(_99), 0u));
+    float _101 = _100.x;
+    int2 _102 = int3(gl_GlobalInvocationID).xy + int2(1);
+    uint2 _103 = uint2(_102);
+    float4 _104 = float4(r_input_depth.read(uint2(_103), 0u));
+    float _105 = _104.x;
+    int2 _106 = int3(gl_GlobalInvocationID).xy + int2(-1);
+    uint2 _107 = uint2(_106);
+    float4 _108 = float4(r_input_depth.read(uint2(_107), 0u));
+    float _109 = _108.x;
+    int2 _110 = int3(gl_GlobalInvocationID).xy + int2(1, -1);
+    uint2 _111 = uint2(_110);
+    float4 _112 = float4(r_input_depth.read(uint2(_111), 0u));
+    float _113 = _112.x;
+    uint2 _114 = uint2(cbFI.renderSize);
+    float _123;
+    int2 _124;
+    if (all(_83 < _114))
     {
-        bool _116 = _82 > _78;
-        _120 = _116 ? _82 : _78;
-        _121 = select(int3(gl_GlobalInvocationID).xy, _79, bool2(_116));
+        bool _119 = _85 > _81;
+        _123 = _119 ? _85 : _81;
+        _124 = select(int3(gl_GlobalInvocationID).xy, _82, bool2(_119));
     }
     else
     {
-        _120 = _78;
-        _121 = int3(gl_GlobalInvocationID).xy;
+        _123 = _81;
+        _124 = int3(gl_GlobalInvocationID).xy;
     }
-    float _130;
-    int2 _131;
-    if (all(_84 < _111))
+    float _133;
+    int2 _134;
+    if (all(_87 < _114))
     {
-        bool _126 = _86 > _120;
-        _130 = _126 ? _86 : _120;
-        _131 = select(_121, _83, bool2(_126));
+        bool _129 = _89 > _123;
+        _133 = _129 ? _89 : _123;
+        _134 = select(_124, _86, bool2(_129));
     }
     else
     {
-        _130 = _120;
-        _131 = _121;
+        _133 = _123;
+        _134 = _124;
     }
-    float _140;
-    int2 _141;
-    if (all(_88 < _111))
+    float _143;
+    int2 _144;
+    if (all(_91 < _114))
     {
-        bool _136 = _90 > _130;
-        _140 = _136 ? _90 : _130;
-        _141 = select(_131, _87, bool2(_136));
+        bool _139 = _93 > _133;
+        _143 = _139 ? _93 : _133;
+        _144 = select(_134, _90, bool2(_139));
     }
     else
     {
-        _140 = _130;
-        _141 = _131;
+        _143 = _133;
+        _144 = _134;
     }
-    float _150;
-    int2 _151;
-    if (all(_92 < _111))
+    float _153;
+    int2 _154;
+    if (all(_95 < _114))
     {
-        bool _146 = _94 > _140;
-        _150 = _146 ? _94 : _140;
-        _151 = select(_141, _91, bool2(_146));
+        bool _149 = _97 > _143;
+        _153 = _149 ? _97 : _143;
+        _154 = select(_144, _94, bool2(_149));
     }
     else
     {
-        _150 = _140;
-        _151 = _141;
+        _153 = _143;
+        _154 = _144;
     }
-    float _160;
-    int2 _161;
-    if (all(_96 < _111))
+    float _163;
+    int2 _164;
+    if (all(_99 < _114))
     {
-        bool _156 = _98 > _150;
-        _160 = _156 ? _98 : _150;
-        _161 = select(_151, _95, bool2(_156));
+        bool _159 = _101 > _153;
+        _163 = _159 ? _101 : _153;
+        _164 = select(_154, _98, bool2(_159));
     }
     else
     {
-        _160 = _150;
-        _161 = _151;
+        _163 = _153;
+        _164 = _154;
     }
-    float _170;
-    int2 _171;
-    if (all(_100 < _111))
+    float _173;
+    int2 _174;
+    if (all(_103 < _114))
     {
-        bool _166 = _102 > _160;
-        _170 = _166 ? _102 : _160;
-        _171 = select(_161, _99, bool2(_166));
+        bool _169 = _105 > _163;
+        _173 = _169 ? _105 : _163;
+        _174 = select(_164, _102, bool2(_169));
     }
     else
     {
-        _170 = _160;
-        _171 = _161;
+        _173 = _163;
+        _174 = _164;
     }
-    float _180;
-    int2 _181;
-    if (all(_104 < _111))
+    float _183;
+    int2 _184;
+    if (all(_107 < _114))
     {
-        bool _176 = _106 > _170;
-        _180 = _176 ? _106 : _170;
-        _181 = select(_171, _103, bool2(_176));
+        bool _179 = _109 > _173;
+        _183 = _179 ? _109 : _173;
+        _184 = select(_174, _106, bool2(_179));
     }
     else
     {
-        _180 = _170;
-        _181 = _171;
+        _183 = _173;
+        _184 = _174;
     }
-    float _190;
-    int2 _191;
-    if (all(_108 < _111))
+    float _193;
+    int2 _194;
+    if (all(_111 < _114))
     {
-        bool _186 = _110 > _180;
-        _190 = _186 ? _110 : _180;
-        _191 = select(_181, _107, bool2(_186));
+        bool _189 = _113 > _183;
+        _193 = _189 ? _113 : _183;
+        _194 = select(_184, _110, bool2(_189));
     }
     else
     {
-        _190 = _180;
-        _191 = _181;
+        _193 = _183;
+        _194 = _184;
     }
-    float2 _198 = r_input_motion_vectors.read(uint2(uint2(_191)), 0u).xy * cbFI.fMotionVectorScale;
-    rw_dilated_depth.write(float4(_190), uint2(_75));
-    rw_dilated_motion_vectors.write(_198.xyyy, uint2(_75));
+    float2 _201 = r_input_motion_vectors.read(uint2(uint2(_194)), 0u).xy * cbFI.fMotionVectorScale;
+    uint2 _203 = uint2(motionCorrection.get_width(), motionCorrection.get_height());
+    int2 _208 = int2(int(_203.x), int(_203.y));
     float2 _211 = float2(cbFI.renderSize);
-    float2 _215 = ((((float2(int3(gl_GlobalInvocationID).xy) + float2(0.5)) / _211) + (_198 * float(length(_198 * float2(cbFI.displaySize)) > 0.100000001490116119384765625))) * _211) - float2(0.5);
-    float2 _216 = floor(_215);
-    int2 _217 = int2(_216);
-    float2 _218 = _215 - _216;
-    float _219 = _218.x;
-    float _220 = 1.0 - _219;
-    float _221 = _218.y;
-    float _222 = 1.0 - _221;
-    spvUnsafeArray<float, 4> _227 = spvUnsafeArray<float, 4>({ _220 * _222, _219 * _222, _220 * _221, _219 * _221 });
-    spvUnsafeArray<float, 4> _69 = _227;
-    for (int _229 = 0; _229 < 4; _229++)
+    float2 _215 = (((float2(_194) + float2(0.5)) / _211) * float2(_208)) - float2(0.5);
+    float2 _216 = fract(_215);
+    int2 _218 = int2(floor(_215));
+    int2 _219 = _208 - int2(1);
+    float4 _222 = motionCorrection.read(uint2(uint2(clamp(_218, int2(0), _219))), 0u);
+    float2 _226 = float2(cbFI.displaySize);
+    float2 _227 = _201 * _226;
+    float2 _228 = _222.xy - _227;
+    float2 _229 = float2(1.0) - _216;
+    float _230 = _229.x;
+    float _231 = _229.y;
+    float _237 = (_230 * _231) * fast::clamp(1.0 - (dot(_228, _228) * 0.0625), 0.0, 1.0);
+    float4 _243 = motionCorrection.read(uint2(uint2(clamp(_218 + int2(1, 0), int2(0), _219))), 0u);
+    float2 _245 = _243.xy - _227;
+    float _246 = _216.x;
+    float _252 = (_246 * _231) * fast::clamp(1.0 - (dot(_245, _245) * 0.0625), 0.0, 1.0);
+    float4 _260 = motionCorrection.read(uint2(uint2(clamp(_218 + int2(0, 1), int2(0), _219))), 0u);
+    float2 _262 = _260.xy - _227;
+    float _263 = _216.y;
+    float _269 = (_230 * _263) * fast::clamp(1.0 - (dot(_262, _262) * 0.0625), 0.0, 1.0);
+    float4 _277 = motionCorrection.read(uint2(uint2(clamp(_218 + int2(1), int2(0), _219))), 0u);
+    float2 _279 = _277.xy - _227;
+    float _285 = (_246 * _263) * fast::clamp(1.0 - (dot(_279, _279) * 0.0625), 0.0, 1.0);
+    float2 _293 = _201 + (((((_222.zw * _237) + (_243.zw * _252)) + (_260.zw * _269)) + (_277.zw * _285)) / (_226 * precise::max(((_237 + _252) + _269) + _285, 0.5)));
+    rw_dilated_depth.write(float4(_193), uint2(_78));
+    rw_dilated_motion_vectors.write(_293.xyyy, uint2(_78));
+    float2 _306 = ((((float2(int3(gl_GlobalInvocationID).xy) + float2(0.5)) / _211) + (_293 * float(length(_293 * _226) > 0.100000001490116119384765625))) * _211) - float2(0.5);
+    float2 _307 = floor(_306);
+    int2 _308 = int2(_307);
+    float2 _309 = _306 - _307;
+    float _310 = _309.x;
+    float _311 = 1.0 - _310;
+    float _312 = _309.y;
+    float _313 = 1.0 - _312;
+    spvUnsafeArray<float, 4> _318 = spvUnsafeArray<float, 4>({ _311 * _313, _310 * _313, _311 * _312, _310 * _312 });
+    spvUnsafeArray<float, 4> _72 = _318;
+    for (int _320 = 0; _320 < 4; _320++)
     {
-        if (_69[_229] > 0.001000000047497451305389404296875)
+        if (_72[_320] > 0.001000000047497451305389404296875)
         {
-            int2 _242 = _217 + _67[_229];
-            if (all(uint2(_242) < _111))
+            int2 _333 = _308 + _69[_320];
+            if (all(uint2(_333) < _114))
             {
-                uint _261 = atomic_fetch_max_explicit((device atomic_uint*)&rw_reconstructed_depth_previous_frame._m0[uint((clamp(_242.y, 0, cbFI.renderSize.y - 1) * cbFI.renderSize.x) + clamp(_242.x, 0, cbFI.renderSize.x - 1))], as_type<uint>(_190), memory_order_relaxed);
+                uint _352 = atomic_fetch_max_explicit((device atomic_uint*)&rw_reconstructed_depth_previous_frame._m0[uint((clamp(_333.y, 0, cbFI.renderSize.y - 1) * cbFI.renderSize.x) + clamp(_333.x, 0, cbFI.renderSize.x - 1))], as_type<uint>(_193), memory_order_relaxed);
             }
         }
     }
@@ -337,7 +363,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
+    int2 _pad2;
 };
 
 struct type_RWStructuredBuffer_uint
@@ -456,7 +482,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
+    int2 _pad2;
 };
 
 struct type_RWStructuredBuffer_uint
@@ -814,7 +840,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
+    int2 _pad2;
 };
 
 struct type_StructuredBuffer_uint
@@ -1011,7 +1037,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
+    int2 _pad2;
 };
 
 struct type_RWStructuredBuffer_uint
@@ -1405,7 +1431,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
+    int2 _pad2;
 };
 
 struct type_StructuredBuffer_uint
@@ -1682,7 +1708,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
+    int2 _pad2;
 };
 
 struct type_StructuredBuffer_uint
@@ -1690,307 +1716,196 @@ struct type_StructuredBuffer_uint
     uint _m0[1];
 };
 
-constant spvUnsafeArray<int2, 4> _86 = spvUnsafeArray<int2, 4>({ int2(0), int2(1, 0), int2(0, 1), int2(1) });
+constant spvUnsafeArray<int2, 4> _88 = spvUnsafeArray<int2, 4>({ int2(0), int2(1, 0), int2(0, 1), int2(1) });
 
-kernel void CS(const device type_StructuredBuffer_uint& r_game_motion_vector_field_x [[buffer(0)]], const device type_StructuredBuffer_uint& r_game_motion_vector_field_y [[buffer(1)]], const device type_StructuredBuffer_uint& r_optical_flow_motion_vector_field_x [[buffer(2)]], const device type_StructuredBuffer_uint& r_optical_flow_motion_vector_field_y [[buffer(3)]], const device type_StructuredBuffer_uint& r_counters [[buffer(8)]], constant type_cbFI& cbFI [[buffer(20)]], texture2d<float> r_previous_interpolation_source [[texture(4)]], texture2d<float> r_current_interpolation_source [[texture(5)]], texture2d<float> r_disocclusion_mask [[texture(6)]], texture2d<float> r_inpainting_pyramid [[texture(7)]], texture2d<float, access::write> rw_output [[texture(12)]], sampler s_LinearClamp [[sampler(0)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+kernel void CS(const device type_StructuredBuffer_uint& r_game_motion_vector_field_x [[buffer(0)]], const device type_StructuredBuffer_uint& r_game_motion_vector_field_y [[buffer(1)]], const device type_StructuredBuffer_uint& r_optical_flow_motion_vector_field_x [[buffer(2)]], const device type_StructuredBuffer_uint& r_optical_flow_motion_vector_field_y [[buffer(3)]], const device type_StructuredBuffer_uint& r_counters [[buffer(8)]], constant type_cbFI& cbFI [[buffer(20)]], texture2d<float> r_previous_interpolation_source [[texture(4)]], texture2d<float> r_current_interpolation_source [[texture(5)]], texture2d<float> r_disocclusion_mask [[texture(6)]], texture2d<float> r_inpainting_pyramid [[texture(7)]], texture2d<float> sceneMotion [[texture(9)]], texture2d<float, access::write> rw_output [[texture(12)]], sampler s_LinearClamp [[sampler(0)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
 {
-    float _522;
-    float3 _523;
+    float _537;
+    float3 _538;
     if (((((int3(gl_GlobalInvocationID).x >= cbFI.interpolationRectBase.x) && (int3(gl_GlobalInvocationID).x < (cbFI.interpolationRectSize.x + cbFI.interpolationRectBase.x))) && (int3(gl_GlobalInvocationID).y >= cbFI.interpolationRectBase.y)) && (int3(gl_GlobalInvocationID).y < (cbFI.interpolationRectSize.y + cbFI.interpolationRectBase.y))) == false)
     {
-        _522 = 0.0;
-        _523 = r_current_interpolation_source.read(uint2(uint2(int3(gl_GlobalInvocationID).xy)), 0u).xyz;
+        _537 = 0.0;
+        _538 = r_current_interpolation_source.read(uint2(uint2(int3(gl_GlobalInvocationID).xy)), 0u).xyz;
     }
     else
     {
-        float _520;
-        float3 _521;
+        float _535;
+        float3 _536;
         if (r_counters._m0[1u] == 0u)
         {
-            _520 = 0.0;
-            _521 = r_current_interpolation_source.read(uint2(uint2(int3(gl_GlobalInvocationID).xy)), 0u).xyz;
+            _535 = 0.0;
+            _536 = r_current_interpolation_source.read(uint2(uint2(int3(gl_GlobalInvocationID).xy)), 0u).xyz;
         }
         else
         {
-            uint2 _134 = uint2(int3(gl_GlobalInvocationID).xy);
-            float2 _143 = float2(cbFI.colorRectSize);
-            float2 _144 = (float2(_134 - uint2(cbFI.colorRectBase)) + float2(0.5)) / _143;
-            float2 _149 = float2(cbFI.displaySize);
-            float2 _150 = (float2(_134) + float2(0.5)) / _149;
-            float2 _153 = float2(cbFI.renderSize);
-            float2 _159 = _143 / _149;
-            int2 _161 = int2(_144 * _153);
-            uint _172 = uint((clamp(_161.y, 0, cbFI.renderSize.y - 1) * cbFI.renderSize.x) + clamp(_161.x, 0, cbFI.renderSize.x - 1));
-            float2 _258;
-            if (!((float((r_game_motion_vector_field_x._m0[_172] >> 21u) & 1023u) * 0.000977517105638980865478515625) > 0.0))
+            uint2 _136 = uint2(int3(gl_GlobalInvocationID).xy);
+            float2 _145 = float2(cbFI.colorRectSize);
+            float2 _146 = (float2(_136 - uint2(cbFI.colorRectBase)) + float2(0.5)) / _145;
+            float2 _151 = float2(cbFI.displaySize);
+            float2 _152 = (float2(_136) + float2(0.5)) / _151;
+            float2 _155 = float2(cbFI.renderSize);
+            float2 _161 = _145 / _151;
+            int2 _163 = int2(_146 * _155);
+            uint _174 = uint((clamp(_163.y, 0, cbFI.renderSize.y - 1) * cbFI.renderSize.x) + clamp(_163.x, 0, cbFI.renderSize.x - 1));
+            float2 _260;
+            if (!((float((r_game_motion_vector_field_x._m0[_174] >> 21u) & 1023u) * 0.000977517105638980865478515625) > 0.0))
             {
-                int2 _193;
-                float4 _196;
-                _193 = cbFI.renderSize;
-                _196 = float4(0.0);
-                int2 _194;
-                float4 _197;
-                for (int _198 = 0; (_198 < 11) && (_196.w == 0.0); _193 = _194, _196 = _197, _198++)
+                int2 _195;
+                float4 _198;
+                _195 = cbFI.renderSize;
+                _198 = float4(0.0);
+                int2 _196;
+                float4 _199;
+                for (int _200 = 0; (_200 < 11) && (_198.w == 0.0); _195 = _196, _198 = _199, _200++)
                 {
-                    _194 = _193 / int2(2);
-                    float2 _208 = (_144 * float2(_194)) - float2(0.5);
-                    float2 _209 = floor(_208);
-                    int2 _210 = int2(_209);
-                    float2 _211 = _208 - _209;
-                    float _212 = _211.x;
-                    float _213 = 1.0 - _212;
-                    float _214 = _211.y;
+                    _196 = _195 / int2(2);
+                    float2 _210 = (_146 * float2(_196)) - float2(0.5);
+                    float2 _211 = floor(_210);
+                    int2 _212 = int2(_211);
+                    float2 _213 = _210 - _211;
+                    float _214 = _213.x;
                     float _215 = 1.0 - _214;
-                    spvUnsafeArray<float, 4> _220 = spvUnsafeArray<float, 4>({ _213 * _215, _212 * _215, _213 * _214, _212 * _214 });
-                    spvUnsafeArray<float, 4> _91 = _220;
-                    float4 _222;
-                    float _225;
-                    _222 = float4(0.0);
-                    _225 = 0.0;
-                    float4 _223;
-                    float _226;
-                    for (int _227 = 0; _227 < 4; _222 = _223, _225 = _226, _227++)
+                    float _216 = _213.y;
+                    float _217 = 1.0 - _216;
+                    spvUnsafeArray<float, 4> _222 = spvUnsafeArray<float, 4>({ _215 * _217, _214 * _217, _215 * _216, _214 * _216 });
+                    spvUnsafeArray<float, 4> _93 = _222;
+                    float4 _224;
+                    float _227;
+                    _224 = float4(0.0);
+                    _227 = 0.0;
+                    float4 _225;
+                    float _228;
+                    for (int _229 = 0; _229 < 4; _224 = _225, _227 = _228, _229++)
                     {
-                        uint2 _235 = uint2(_210 + _86[_227]);
-                        if (all(_235 < uint2(_194)))
+                        uint2 _237 = uint2(_212 + _88[_229]);
+                        if (all(_237 < uint2(_196)))
                         {
-                            float4 _243 = r_inpainting_pyramid.read(uint2(_235), uint(_198));
-                            float _244 = _243.z;
-                            float _250 = (_91[_227] * float(_244 > 0.0)) * _244;
-                            _223 = _222 + (_243 * _250);
-                            _226 = _225 + _250;
+                            float4 _245 = r_inpainting_pyramid.read(uint2(_237), uint(_200));
+                            float _246 = _245.z;
+                            float _252 = (_93[_229] * float(_246 > 0.0)) * _246;
+                            _225 = _224 + (_245 * _252);
+                            _228 = _227 + _252;
                         }
                         else
                         {
-                            _223 = _222;
-                            _226 = _225;
+                            _225 = _224;
+                            _228 = _227;
                         }
                     }
-                    _197 = _222 / float4((_225 > 0.0) ? _225 : 1.0);
+                    _199 = _224 / float4((_227 > 0.0) ? _227 : 1.0);
                 }
-                _258 = _196.xy;
+                _260 = _198.xy;
             }
             else
             {
-                _258 = float2(float2(as_type<half2>(r_game_motion_vector_field_x._m0[_172] & 65535u)).x, float2(as_type<half2>(r_game_motion_vector_field_y._m0[_172] & 65535u)).x);
+                _260 = float2(float2(as_type<half2>(r_game_motion_vector_field_x._m0[_174] & 65535u)).x, float2(as_type<half2>(r_game_motion_vector_field_y._m0[_174] & 65535u)).x);
             }
-            float2 _259 = _144 - _258;
-            float _260 = _259.x;
-            float _264 = _259.y;
-            float2 _270 = _144 + _258;
-            float _271 = _270.x;
-            float _275 = _270.y;
-            int2 _288 = int2(cbFI.opticalFlowBlockSize);
-            int2 _292 = (((int2(rint(float2(1.0) / cbFI.opticalFlowScale)) + _288) - int2(1)) / _288) * int2(1);
-            int2 _295 = int2(float2(_292) * 1.0);
-            float2 _298 = (_150 * float2(_295)) - float2(0.5);
-            float2 _299 = floor(_298);
-            int2 _300 = int2(_299);
-            float2 _301 = _298 - _299;
-            float _302 = _301.x;
-            float _303 = 1.0 - _302;
-            float _304 = _301.y;
-            float _305 = 1.0 - _304;
-            spvUnsafeArray<float, 4> _310 = spvUnsafeArray<float, 4>({ _303 * _305, _302 * _305, _303 * _304, _302 * _304 });
-            spvUnsafeArray<float, 4> _93 = _310;
-            float2 _312;
-            float _315;
-            _312 = float2(0.0);
-            _315 = 0.0;
-            float2 _313;
-            float _316;
-            for (int _317 = 0; _317 < 4; _312 = _313, _315 = _316, _317++)
+            float2 _267 = sceneMotion.sample(s_LinearClamp, (_146 - _260), level(0.0)).xy * 0.5;
+            float2 _269 = (_267 - _260) * _151;
+            float2 _274 = mix(_260, _267, float2(1.0 - smoothstep(0.039999999105930328369140625, 1.0, dot(_269, _269))));
+            float2 _275 = _146 - _274;
+            float _276 = _275.x;
+            float _280 = _275.y;
+            float2 _286 = _146 + _274;
+            float _287 = _286.x;
+            float _291 = _286.y;
+            int2 _304 = int2(cbFI.opticalFlowBlockSize);
+            int2 _308 = (((int2(rint(float2(1.0) / cbFI.opticalFlowScale)) + _304) - int2(1)) / _304) * int2(1);
+            int2 _311 = int2(float2(_308) * 1.0);
+            float2 _314 = (_152 * float2(_311)) - float2(0.5);
+            float2 _315 = floor(_314);
+            int2 _316 = int2(_315);
+            float2 _317 = _314 - _315;
+            float _318 = _317.x;
+            float _319 = 1.0 - _318;
+            float _320 = _317.y;
+            float _321 = 1.0 - _320;
+            spvUnsafeArray<float, 4> _326 = spvUnsafeArray<float, 4>({ _319 * _321, _318 * _321, _319 * _320, _318 * _320 });
+            spvUnsafeArray<float, 4> _95 = _326;
+            float2 _328;
+            float _331;
+            _328 = float2(0.0);
+            _331 = 0.0;
+            float2 _329;
+            float _332;
+            for (int _333 = 0; _333 < 4; _328 = _329, _331 = _332, _333++)
             {
-                int2 _324 = _300 + _86[_317];
-                if (all(uint2(_324) < uint2(_295)))
+                int2 _340 = _316 + _88[_333];
+                if (all(uint2(_340) < uint2(_311)))
                 {
-                    int _337 = _292.x;
-                    uint _343 = uint((clamp(_324.y, 0, _292.y - 1) * _337) + clamp(_324.x, 0, _337 - 1));
-                    uint2 _350 = uint2(int2(uint2(r_optical_flow_motion_vector_field_x._m0[_343], r_optical_flow_motion_vector_field_y._m0[_343])));
-                    _313 = _312 + (float2(float2(as_type<half2>(_350.x & 65535u)).x, float2(as_type<half2>(_350.y & 65535u)).x) * _93[_317]);
-                    _316 = _315 + _93[_317];
+                    int _353 = _308.x;
+                    uint _359 = uint((clamp(_340.y, 0, _308.y - 1) * _353) + clamp(_340.x, 0, _353 - 1));
+                    uint2 _366 = uint2(int2(uint2(r_optical_flow_motion_vector_field_x._m0[_359], r_optical_flow_motion_vector_field_y._m0[_359])));
+                    _329 = _328 + (float2(float2(as_type<half2>(_366.x & 65535u)).x, float2(as_type<half2>(_366.y & 65535u)).x) * _95[_333]);
+                    _332 = _331 + _95[_333];
                 }
                 else
                 {
-                    _313 = _312;
-                    _316 = _315;
+                    _329 = _328;
+                    _332 = _331;
                 }
             }
-            float2 _368;
-            if (_315 > 0.0)
+            float2 _384;
+            if (_331 > 0.0)
             {
-                _368 = _312 / float2(_315);
+                _384 = _328 / float2(_331);
             }
             else
             {
-                _368 = _312;
+                _384 = _328;
             }
-            float2 _375 = float2(fast::clamp(r_disocclusion_mask.sample(s_LinearClamp, (_143 * (_152 / float2(cbFI.maxRenderSize))), level(0.0)).xy, float2(0.0), float2(1.0)) == float2(1.0));
-            float2 _379 = ((_149 + (_257 * _158)) * _148) - float2(0.5) + cbFI.prevJitter;
-            float2 _380 = floor(_379);
-            int2 _381 = int2(_380);
-            float2 _382 = _379 - _380;
-            float _383 = _382.x;
-            float _384 = 1.0 - _383;
-            float _385 = _382.y;
-            float _386 = 1.0 - _385;
-            spvUnsafeArray<float, 4> _391 = spvUnsafeArray<float, 4>({ _384 * _386, _383 * _386, _384 * _385, _383 * _385 });
-            spvUnsafeArray<float, 4> _94 = _391;
-            float3 _393;
-            float _396;
-            _393 = float3(0.0);
-            _396 = 0.0;
-            float3 _394;
-            float _397;
-            for (int _398 = 0; _398 < 4; _393 = _394, _396 = _397, _398++)
+            float2 _391 = float2(fast::clamp(r_disocclusion_mask.sample(s_LinearClamp, (_146 * (_155 / float2(cbFI.maxRenderSize))), level(0.0)).xy, float2(0.0), float2(1.0)) == float2(1.0));
+            float2 _393 = _152 + (_274 * _161);
+            float2 _398 = fast::clamp((precise::min(_393, float2(1.0) - _393) * _151) + float2(0.5), float2(0.0), float2(1.0));
+            float4 _405 = r_previous_interpolation_source.sample(s_LinearClamp, _393, level(0.0));
+            bool _407 = (_398.x * _398.y) == 0.0;
+            float3 _409 = select(float3(_405.x, _405.y, _405.z), float3(0.0), bool3(_407));
+            float2 _412 = _152 + ((-_274) * _161);
+            float2 _417 = fast::clamp((precise::min(_412, float2(1.0) - _412) * _151) + float2(0.5), float2(0.0), float2(1.0));
+            bool _424 = (_417.x * _417.y) == 0.0;
+            bool3 _425 = bool3(_424);
+            float3 _426 = select(r_current_interpolation_source.sample(s_LinearClamp, _412, level(0.0)).xyz, float3(0.0), _425);
+            float2 _428 = _152 + (_384 * _161);
+            float2 _433 = fast::clamp((precise::min(_428, float2(1.0) - _428) * _151) + float2(0.5), float2(0.0), float2(1.0));
+            float _436 = _433.x * _433.y;
+            float4 _438 = r_previous_interpolation_source.sample(s_LinearClamp, _428, level(0.0));
+            float3 _442 = select(float3(_438.x, _438.y, _438.z), float3(0.0), bool3(_436 == 0.0));
+            float2 _445 = _152 + ((-_384) * _161);
+            float2 _450 = fast::clamp((precise::min(_445, float2(1.0) - _445) * _151) + float2(0.5), float2(0.0), float2(1.0));
+            float _453 = _450.x * _450.y;
+            float3 _459 = select(r_current_interpolation_source.sample(s_LinearClamp, _445, level(0.0)).xyz, float3(0.0), bool3(_453 == 0.0));
+            float _463 = _391.x * float(!(!(((_287 > 0.0) && (_287 < 1.0)) && ((_291 > 0.0) && (_291 < 1.0)))));
+            float _467 = _391.y * float(!(!(((_276 > 0.0) && (_276 < 1.0)) && ((_280 > 0.0) && (_280 < 1.0)))));
+            float3 _490;
+            if (_407)
             {
-                int2 _405 = _381 + _87[_398];
-                int _406 = _405.x;
-                int _413 = _405.y;
-                if ((((_406 >= cbFI.colorRectBase.x) && (_406 < (cbFI.colorRectSize.x + cbFI.colorRectBase.x))) && (_413 >= cbFI.colorRectBase.y)) && (_413 < (cbFI.colorRectSize.y + cbFI.colorRectBase.y)))
-                {
-                    _394 = _393 + (r_previous_interpolation_source.read(uint2(uint2(_405)), 0u).xyz * _94[_398]);
-                    _397 = _396 + _94[_398];
-                }
-                else
-                {
-                    _394 = _393;
-                    _397 = _396;
-                }
-            }
-            float3 _436 = select(float3(0.0), _393 / float3(_396), bool3(_396 != 0.0));
-            float2 _441 = ((_149 + ((-_257) * _158)) * _148) - float2(0.5) + cbFI.fJitter;
-            float2 _442 = floor(_441);
-            int2 _443 = int2(_442);
-            float2 _444 = _441 - _442;
-            float _445 = _444.x;
-            float _446 = 1.0 - _445;
-            float _447 = _444.y;
-            float _448 = 1.0 - _447;
-            spvUnsafeArray<float, 4> _453 = spvUnsafeArray<float, 4>({ _446 * _448, _445 * _448, _446 * _447, _445 * _447 });
-            spvUnsafeArray<float, 4> _96 = _453;
-            float3 _455;
-            float _458;
-            _455 = float3(0.0);
-            _458 = 0.0;
-            float3 _456;
-            float _459;
-            for (int _460 = 0; _460 < 4; _455 = _456, _458 = _459, _460++)
-            {
-                int2 _467 = _443 + _87[_460];
-                int _468 = _467.x;
-                int _475 = _467.y;
-                if ((((_468 >= cbFI.colorRectBase.x) && (_468 < (cbFI.colorRectSize.x + cbFI.colorRectBase.x))) && (_475 >= cbFI.colorRectBase.y)) && (_475 < (cbFI.colorRectSize.y + cbFI.colorRectBase.y)))
-                {
-                    _456 = _455 + (r_current_interpolation_source.read(uint2(uint2(_467)), 0u).xyz * _96[_460]);
-                    _459 = _458 + _96[_460];
-                }
-                else
-                {
-                    _456 = _455;
-                    _459 = _458;
-                }
-            }
-            float3 _498 = select(float3(0.0), _455 / float3(_458), bool3(_458 != 0.0));
-            float2 _502 = ((_149 + (_367 * _158)) * _148) - float2(0.5) + cbFI.prevJitter;
-            float2 _503 = floor(_502);
-            int2 _504 = int2(_503);
-            float2 _505 = _502 - _503;
-            float _506 = _505.x;
-            float _507 = 1.0 - _506;
-            float _508 = _505.y;
-            float _509 = 1.0 - _508;
-            spvUnsafeArray<float, 4> _514 = spvUnsafeArray<float, 4>({ _507 * _509, _506 * _509, _507 * _508, _506 * _508 });
-            spvUnsafeArray<float, 4> _98 = _514;
-            float3 _516;
-            float _519;
-            _516 = float3(0.0);
-            _519 = 0.0;
-            float3 _517;
-            float _520;
-            for (int _521 = 0; _521 < 4; _516 = _517, _519 = _520, _521++)
-            {
-                int2 _528 = _504 + _87[_521];
-                int _529 = _528.x;
-                int _536 = _528.y;
-                if ((((_529 >= cbFI.colorRectBase.x) && (_529 < (cbFI.colorRectSize.x + cbFI.colorRectBase.x))) && (_536 >= cbFI.colorRectBase.y)) && (_536 < (cbFI.colorRectSize.y + cbFI.colorRectBase.y)))
-                {
-                    _517 = _516 + (r_previous_interpolation_source.read(uint2(uint2(_528)), 0u).xyz * _98[_521]);
-                    _520 = _519 + _98[_521];
-                }
-                else
-                {
-                    _517 = _516;
-                    _520 = _519;
-                }
-            }
-            float3 _559 = select(float3(0.0), _516 / float3(_519), bool3(_519 != 0.0));
-            float2 _564 = ((_149 + ((-_367) * _158)) * _148) - float2(0.5) + cbFI.fJitter;
-            float2 _565 = floor(_564);
-            int2 _566 = int2(_565);
-            float2 _567 = _564 - _565;
-            float _568 = _567.x;
-            float _569 = 1.0 - _568;
-            float _570 = _567.y;
-            float _571 = 1.0 - _570;
-            spvUnsafeArray<float, 4> _576 = spvUnsafeArray<float, 4>({ _569 * _571, _568 * _571, _569 * _570, _568 * _570 });
-            spvUnsafeArray<float, 4> _100 = _576;
-            float3 _578;
-            float _581;
-            _578 = float3(0.0);
-            _581 = 0.0;
-            float3 _579;
-            float _582;
-            for (int _583 = 0; _583 < 4; _578 = _579, _581 = _582, _583++)
-            {
-                int2 _590 = _566 + _87[_583];
-                int _591 = _590.x;
-                int _598 = _590.y;
-                if ((((_591 >= cbFI.colorRectBase.x) && (_591 < (cbFI.colorRectSize.x + cbFI.colorRectBase.x))) && (_598 >= cbFI.colorRectBase.y)) && (_598 < (cbFI.colorRectSize.y + cbFI.colorRectBase.y)))
-                {
-                    _579 = _578 + (r_current_interpolation_source.read(uint2(uint2(_590)), 0u).xyz * _100[_583]);
-                    _582 = _581 + _100[_583];
-                }
-                else
-                {
-                    _579 = _578;
-                    _582 = _581;
-                }
-            }
-            float3 _621 = select(float3(0.0), _578 / float3(_581), bool3(_581 != 0.0));
-            float _625 = _375.x * float(!(!(((_270 > 0.0) && (_270 < 1.0)) && ((_274 > 0.0) && (_274 < 1.0)))));
-            float _629 = _375.y * float(!(!(((_259 > 0.0) && (_259 < 1.0)) && ((_263 > 0.0) && (_263 < 1.0)))));
-            bool _648 = _396 == 0.0;
-            float3 _655;
-            if (_648)
-            {
-                _655 = _498;
+                _490 = _426;
             }
             else
             {
-                _475 = select(mix(_394, _411, float3(fast::clamp((0.5 + (0.5 * (1.0 - _448))) - (0.5 * (1.0 - _452)), 0.0, 1.0))), _394, _410);
+                _490 = select(mix(_409, _426, float3(fast::clamp((0.5 + (0.5 * (1.0 - _463))) - (0.5 * (1.0 - _467)), 0.0, 1.0))), _409, _425);
             }
-            bool _478 = _421 > 0.0;
-            float _485;
-            if (_478 && (_438 > 0.0))
+            bool _493 = _436 > 0.0;
+            float _500;
+            if (_493 && (_453 > 0.0))
             {
-                _485 = 0.5;
+                _500 = 0.5;
             }
             else
             {
-                _485 = _478 ? 0.0 : 1.0;
+                _500 = _493 ? 0.0 : 1.0;
             }
-            float _490 = precise::max(length(_427), length(_444));
-            float3 _492 = float3(_490);
-            float _499 = precise::max(length(_394), length(_411));
-            float3 _501 = float3(_499);
-            _520 = (_392 && _409) ? 1.0 : fast::clamp(precise::max(0.0, float(length(float2(_448, _452)) <= 0.001000000047497451305389404296875)), 0.0, 1.0);
-            _521 = mix(mix(_427, _444, float3(_485)), _475, float3(fast::clamp(mix(powr(fast::clamp(mix(precise::max(0.001000000047497451305389404296875, (_499 > 0.0) ? dot(_394 / _501, _411 / _501) : 1.0), 1.0, fast::clamp(fast::clamp(1.0 - precise::min(_448, _452), 0.0, 1.0), 0.0, 1.0)) / precise::max(0.001000000047497451305389404296875, (_490 > 0.0) ? dot(_427 / _492, _444 / _492) : 1.0), 0.0, 1.0), 1.0), 1.0, float(r_counters._m0[1u] < 10u)), 0.0, 1.0)));
+            float _505 = precise::max(length(_442), length(_459));
+            float3 _507 = float3(_505);
+            float _514 = precise::max(length(_409), length(_426));
+            float3 _516 = float3(_514);
+            _535 = (_407 && _424) ? 1.0 : fast::clamp(precise::max(0.0, float(length(float2(_463, _467)) <= 0.001000000047497451305389404296875)), 0.0, 1.0);
+            _536 = mix(mix(_442, _459, float3(_500)), _490, float3(fast::clamp(mix(powr(fast::clamp(mix(precise::max(0.001000000047497451305389404296875, (_514 > 0.0) ? dot(_409 / _516, _426 / _516) : 1.0), 1.0, fast::clamp(fast::clamp(1.0 - precise::min(_463, _467), 0.0, 1.0), 0.0, 1.0)) / precise::max(0.001000000047497451305389404296875, (_505 > 0.0) ? dot(_442 / _507, _459 / _507) : 1.0), 0.0, 1.0), 1.0), 1.0, float(r_counters._m0[1u] < 10u)), 0.0, 1.0)));
         }
-        _522 = _520;
-        _523 = _521;
+        _537 = _535;
+        _538 = _536;
     }
-    rw_output.write(float4(_523, _522), uint2(uint2(int3(gl_GlobalInvocationID).xy)));
+    rw_output.write(float4(_538, _537), uint2(uint2(int3(gl_GlobalInvocationID).xy)));
 }
 
 )FSR";
@@ -2030,7 +1945,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
+    int2 _pad2;
 };
 
 struct type_Reduction
@@ -2243,7 +2158,7 @@ struct type_cbFI
     float2 fJitter;
     float2 fMotionVectorScale;
     int2 colorRectBase;
-    float2 prevJitter;  // previous frame's jitter, render pixels: unjitter the previous backbuffer
+    int2 _pad2;
 };
 
 constant float3 _89 = {};

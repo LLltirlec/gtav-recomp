@@ -4,6 +4,8 @@
 *.cpp text eol=lf
 *.h text eol=lf
 *.inc text eol=lf
+# SPIRV-Cross renumbers shader temporaries. Regenerate after merging fsr_framegen.py.
+gtav/src/native/shaders/fsr2/framegen.inc -merge
 *.hlsl text eol=lf
 *.md text eol=lf
 *.txt text eol=lf

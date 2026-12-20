@@ -3676,7 +3676,6 @@ struct Backend::Impl {
     uint32_t age = 0;
     bool requested = false, for_hdr = false, captured = false, failed = false;
     uint32_t previous_slot = Backend::kFramesInFlight;
-    float prev_jitter_x = 0, prev_jitter_y = 0;  // the previous frame's jitter in render pixels
     uint32_t logged = 0;
   } fg;
 
@@ -3768,10 +3767,11 @@ struct Backend::Impl {
     in.motion = taa.motion.get();
     in.output = fg.output.get();
     in.input_width = taa.width, in.input_height = taa.height;
+    // Depth and motion use render pixels. Both HUD-less colors are captured
+    // after temporal reconstruction, so applying jitter to them again would
+    // shift only the generated frames as the Halton phase changes.
     in.jitter_x = taa.jitter[0] * taa.scene_scale;
     in.jitter_y = taa.jitter[1] * taa.scene_scale;
-    in.prev_jitter_x = fg.prev_jitter_x;
-    in.prev_jitter_y = fg.prev_jitter_y;
     in.share_scaler = !taa.fsr;
     in.frame_index = fg.age;
     in.delta_time = delta_time;
@@ -3786,14 +3786,6 @@ struct Backend::Impl {
     }
     in.depth_reversed = true;
     const char* provider = fg.amd ? "AMD FSR" : "MetalFX";
-    if (fg.amd) {
-      // The AMD FSR interpolate pass samples the current and previous HUD-less backbuffers at their
-      // own Halton jitter (render pixels) and must unjitter each before blending. in.jitter_x was set
-      // in guest pixels above (the Apple paths read it in guest pixels), so switch it to render pixels
-      // for the AMD path, which is the only reader of it here. The previous frame's is prev_jitter_x.
-      in.jitter_x = taa.jitter[0];
-      in.jitter_y = taa.jitter[1];
-    }
     if (!(fg.amd ? metalfx::FsrInterpolate(list, in) : metalfx::Interpolate(list, in))) {
       fg.failed = true;
       REXLOG_WARN("[metal] {} frame generation failed, disabling until settings change", provider);
@@ -9411,12 +9403,6 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   s.taa.has_view_inverse = false;
   s.taa.resolve_command = ~size_t(0);
   if (s.taa.active) {
-    // s.taa.jitter here is still the previous frame's jitter, in render pixels (it was divided by
-    // scene_scale when the previous frame set it, before this frame overwrites it below). Frame
-    // generation must unjitter both backbuffers (each drawn at its own Halton phase) with its own
-    // render-pixel offset before sampling, so keep the previous frame's for the interpolate pass.
-    s.fg.prev_jitter_x = s.taa.jitter[0];
-    s.fg.prev_jitter_y = s.taa.jitter[1];
     const float ratio = s.rs / s.taa.scene_scale;
     s.taa.phases = s.taa.fsr ? std::max(1, int(8 * ratio * ratio)) : 8;
     const uint32_t phase = uint32_t(s.frame % s.taa.phases) + 1;
