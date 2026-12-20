@@ -86,6 +86,7 @@ constexpr const char* kSettings[] = {
     "gtav_widescreen",
     "gtav_native_upscaler",
     "gtav_native_fsr_sharpness",
+    "gtav_native_fsr_scene_sharpness",
     "gtav_big_reticle",
     "gtav_native_hdr",
     "gtav_native_hdr_peak",
@@ -366,7 +367,7 @@ void BuildGuide(bool opening) {
   ImGui::PopStyleColor(13);
 }
 
-void Build(uint32_t fps, double frame_ms) {
+void Build(uint32_t fps, double frame_ms, const FrameSizes& sizes) {
   bool open = true;
 #if GTAV_MENU_PHONE
   // Phones: one sheet under the overlay's Menu button, as wide as the screen allows, two columns
@@ -393,12 +394,19 @@ void Build(uint32_t fps, double frame_ms) {
   }
 #else
   ImGui::SetNextWindowPos(ImVec2(40.0f * g_scale, 40.0f * g_scale), ImGuiCond_FirstUseEver);
-  ImGui::SetNextWindowSize(ImVec2(520.0f * g_scale, 0.0f), ImGuiCond_FirstUseEver);
+  const auto display = ImGui::GetIO().DisplaySize;
+  ImGui::SetNextWindowSizeConstraints(ImVec2(std::min(display.x, 480.f * g_scale), std::min(display.y, 300.f * g_scale)),
+                                      display);
+  ImGui::SetNextWindowSize(ImVec2(std::min(display.x * .94f, 600.f * g_scale),
+                                  std::min(display.y * .88f, 590.f * g_scale)), ImGuiCond_FirstUseEver);
   if (!ImGui::Begin("Settings (F1 / Esc / B to close)", &open, ImGuiWindowFlags_NoCollapse)) {
     ImGui::End();
     return;
   }
-  ImGui::Text("%u fps  (%.1f ms per frame)", fps, frame_ms);
+  ImGui::Text("%u FPS shown   %.1f ms", fps, frame_ms);
+  if (sizes.gameW && sizes.sceneW)
+    ImGui::TextColored(ImVec4(.6f, .8f, 1.f, 1.f), "3D %ux%u   >   Game %ux%u   >   Display %ux%u", sizes.sceneW, sizes.sceneH,
+                        sizes.gameW, sizes.gameH, sizes.displayW, sizes.displayH);
 #endif
   ImGui::Separator();
 
@@ -411,7 +419,7 @@ void Build(uint32_t fps, double frame_ms) {
     }
     if (help && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", help);
   };
-  // Combos and sliders. Desktop: the label to the right of a control `width` wide. Phones: the
+  // Desktop uses aligned labels and controls in two columns. Phones show the
   // label on its own line and the control as wide as its column, so the whole row is the target.
   std::string wide_id;
   auto wide = [&](const char* label, float width) {
@@ -421,8 +429,11 @@ void Build(uint32_t fps, double frame_ms) {
     ImGui::SetNextItemWidth(-FLT_MIN);
     wide_id = std::string("##") + label;
 #else
-    ImGui::SetNextItemWidth(width * g_scale);
-    wide_id = label;
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(label);
+    ImGui::SameLine(230.f * g_scale);
+    ImGui::SetNextItemWidth(std::min(ImGui::GetContentRegionAvail().x, std::max(width, 300.f) * g_scale));
+    wide_id = std::string("##") + label;
 #endif
     return wide_id.c_str();
   };
@@ -435,7 +446,7 @@ void Build(uint32_t fps, double frame_ms) {
     ImGui::SameLine();
     if (ImGui::Button("Max performance", ImVec2(half, 0.0f))) ApplyPreset(false);
 #else
-    ImGui::TextUnformatted("Preset");
+    ImGui::SeparatorText("Presets");
     if (ImGui::Button("Best image")) ApplyPreset(true);
     ImGui::SameLine();
     if (ImGui::Button("Max performance")) ApplyPreset(false);
@@ -447,7 +458,7 @@ void Build(uint32_t fps, double frame_ms) {
     int limit = std::atoi(rex::cvar::GetFlagByName("gtav_fps_limit").c_str());
     int choice = limit == 30 ? 0 : limit == 60 ? 1 : limit <= 0 ? 2 : 3;
     const char* limits[] = {"30 (the game's own limiter)", "60", "Uncapped", "Custom (command line)"};
-    if (ImGui::Combo(wide("Frame rate limit", 260.0f), &choice, limits, choice == 3 ? 4 : 3) && choice < 3) {
+    if (ImGui::Combo(wide("Game FPS limit", 260.0f), &choice, limits, choice == 3 ? 4 : 3) && choice < 3) {
       rex::cvar::SetFlagByName("gtav_fps_limit", choice == 0 ? "30" : choice == 1 ? "60" : "0");
       changed = true;
     }
@@ -466,9 +477,8 @@ void Build(uint32_t fps, double frame_ms) {
       changed = true;
     }
     if (ImGui::IsItemHovered())
-      ImGui::SetTooltip("3D rendering resolution: above the Xbox's 1280x720 it is supersampled down to the screen,\n"
-                        "which smooths edges (on top of the game's FXAA). The HUD stays at the game's own size.\n"
-                        "Takes effect the next time the game starts.");
+      ImGui::SetTooltip("Target for 3D reconstruction and post-processing. The window can have a different size.\n"
+                        "Restart the game to change this resolution.");
     if (std::abs(now - started) > 0.01)
       ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Restart the game to apply.");
   };
@@ -483,24 +493,24 @@ void Build(uint32_t fps, double frame_ms) {
     // [upscaler][quality] -> preset (Backend's kTaaScale)
     static constexpr int kPresets[][5] = {
         {0}, {10, 12, 13, 14, 11}, {1, 2, 3, 4, 9}, {8, 5, 6, 7, 15},
-        {16, 17, 18, 19}, {28, 29, 30, 31}, {20, 21, 22, 23}, {24, 25, 26, 27}};
+        {16, 17, 18, 19, 32}, {28, 29, 30, 31, 33}, {20, 21, 22, 23, 34}, {24, 25, 26, 27, 35}};
     static const char* kUpscalers[] = {
         "Off (the game's FXAA)", "Snapdragon GSR 2", "MetalFX Temporal", "MetalFX Spatial",
         "AMD FSR 2.3.4", "AMD FSR 3.1.6", "FSR 4.1.2 Lite", "FSR 4.1.1 Full"};
     static_assert(IM_ARRAYSIZE(kPresets) == IM_ARRAYSIZE(kUpscalers));
-    static const char* kFsrQualities[] = {"Quality", "Balanced", "Performance", "Ultra Performance"};
+    static const char* kFsrQualities[] = {"Quality (67%)", "Balanced (59%)", "Performance (50%)", "Ultra Performance (33%)", "Native AA (100%)"};
     static const char* kQualities[] = {"Native AA (100%)", "Quality (81%)", "Balanced (63%)", "Performance (50%)",
                                        "Xbox 1280x720"};
-    const int preset = std::clamp(std::atoi(rex::cvar::GetFlagByName("gtav_native_metalfx_aa").c_str()), 0, 31);
+    const int preset = std::clamp(std::atoi(rex::cvar::GetFlagByName("gtav_native_metalfx_aa").c_str()), 0, 35);
     int upscaler = 0, quality = 0;
     for (int u = 1; u < IM_ARRAYSIZE(kPresets); u++)
-      for (int q = 0; q < (u >= 4 ? 4 : 5); q++)
+      for (int q = 0; q < 5; q++)
         if (kPresets[u][q] == preset) upscaler = u, quality = q;
     auto apply = [&] {
       rex::cvar::SetFlagByName("gtav_native_metalfx_aa", std::to_string(kPresets[upscaler][quality]));
       changed = true;
     };
-    if (ImGui::Combo(wide("Scene upscaling", 240.0f), &upscaler, kUpscalers, IM_ARRAYSIZE(kUpscalers))) {
+    if (ImGui::Combo(wide("3D upscaler / AA", 260.0f), &upscaler, kUpscalers, IM_ARRAYSIZE(kUpscalers))) {
       quality = 0;
       apply();
     }
@@ -509,7 +519,7 @@ void Build(uint32_t fps, double frame_ms) {
                         "Select MetalFX Temporal, FSR 2, FSR 3 or FSR 4 to enable frame generation.\n"
                         "Display scaling controls the final picture independently.");
     ImGui::BeginDisabled(upscaler == 0);
-    if (ImGui::Combo(wide("Upscaling quality", 260.0f), &quality, upscaler >= 4 ? kFsrQualities : kQualities, upscaler >= 4 ? 4 : 5)) apply();
+    if (ImGui::Combo(wide("3D input quality", 260.0f), &quality, upscaler >= 4 ? kFsrQualities : kQualities, 5)) apply();
     ImGui::EndDisabled();
     if (upscaler >= 4 && ImGui::IsItemHovered())
       ImGui::SetTooltip("FSR reconstructs the scene before HUD drawing. Lower internal resolutions can soften fine detail.");
@@ -518,22 +528,27 @@ void Build(uint32_t fps, double frame_ms) {
                         "size. Native AA: full size, anti-aliasing only. Quality, Balanced, Performance: faster and\n"
                         "cooler, a little softer. Xbox 1280x720: the scene at the Xbox's own size, upscaled to the\n"
                         "resolution above.");
+    if (upscaler >= 4) {
+      int sharp = std::clamp(std::atoi(rex::cvar::GetFlagByName("gtav_native_fsr_scene_sharpness").c_str()), 0, 100);
+      if (ImGui::SliderInt(wide("Scene sharpness", 260.f), &sharp, 0, 100, "%d%%")) {
+        rex::cvar::SetFlagByName("gtav_native_fsr_scene_sharpness", std::to_string(sharp));
+        changed = true;
+      }
+      if (ImGui::IsItemHovered()) ImGui::SetTooltip("AMD RCAS before the HUD. Set to 0 to turn it off.");
+    }
     if (upscaler >= 6) {
       if (const char* reason = metalfx::Fsr4Issue())
         ImGui::TextWrapped("%s Using FSR 2 %s.", reason, kFsrQualities[quality == 3 ? 0 : quality]);
     }
-    const char* cmaaFlag = upscaler == 4 ? "gtav_native_fsr2_cmaa2" : "gtav_native_cmaa2";
-    bool cmaa2 = (upscaler == 3 || upscaler == 4) && GetBool(cmaaFlag);
-    ImGui::BeginDisabled(upscaler != 3 && upscaler != 4);
-    if (ImGui::Checkbox("CMAA2 anti-aliasing", &cmaa2)) {
-      SetBool(cmaaFlag, cmaa2);
-      changed = true;
-    }
-    ImGui::EndDisabled();
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-      ImGui::SetTooltip("Smooth jagged edges before MetalFX Spatial or after FSR 2. The HUD stays sharp.");
+    if (upscaler == 3 || upscaler == 4)
+      check("CMAA2 anti-aliasing", upscaler == 4 ? "gtav_native_fsr2_cmaa2" : "gtav_native_cmaa2",
+            "Extra edge smoothing before MetalFX Spatial or after FSR 2. The HUD stays sharp.");
+  };
+  auto generation = [&] {
+    if (!g_metal) return;
+    const int preset = std::atoi(rex::cvar::GetFlagByName("gtav_native_metalfx_aa").c_str());
     const char* issue = metalfx::FrameInterpolationIssue();
-    const bool temporal = upscaler == 2 || upscaler >= 4;
+    const bool temporal = (preset >= 1 && preset <= 4) || preset == 9 || preset >= 16;
     int fg = !temporal ? 0 : GetBool("gtav_native_fsr_framegen") ? 1 :
              GetBool("gtav_native_metalfx_framegen") ? 2 : 0;
     const char* modes[] = {"Off", "AMD FSR Frame Generation", "Apple MetalFX"};
@@ -542,9 +557,7 @@ void Build(uint32_t fps, double frame_ms) {
         ImGui::BeginDisabled(i == 2 && issue);
         if (ImGui::Selectable(modes[i], fg == i)) {
           if (i && !temporal) {
-            upscaler = i == 1 ? 5 : 2;
-            quality = 0;
-            apply();
+            rex::cvar::SetFlagByName("gtav_native_metalfx_aa", i == 1 ? "28" : "1");
           }
           SetBool("gtav_native_metalfx_framegen", i == 2);
           SetBool("gtav_native_fsr_framegen", i == 1);
@@ -563,7 +576,7 @@ void Build(uint32_t fps, double frame_ms) {
   static const bool hdr_started = GetBool("gtav_native_hdr");
   static const bool widescreen_started = GetBool("gtav_widescreen");
 #endif
-  auto picture = [&] {
+  auto renderer = [&] {
 #if defined(__APPLE__)
     int api = rex::cvar::GetFlagByName("gtav_native_api") == "metal";
     static const char* apis[] = {"Vulkan (MoltenVK)", "Metal"};
@@ -579,29 +592,36 @@ void Build(uint32_t fps, double frame_ms) {
     if (GetBool("gtav_widescreen") != widescreen_started)
       ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Restart the game to apply.");
 #endif
-    check("Bigger crosshair", "gtav_big_reticle",
-          "The weapon crosshair easier to see on a small screen: the Simple dot twice the size, the\n"
-          "Complex crosshair's lines thicker, both pure white and fully opaque.");
-    check("Xbox 360 TV Look", "gtav_native_tv_look",
-          "The picture as the Xbox 360 showed it on a TV, which GTA V was made for: deep blacks and\n"
-          "shadows, richer colour, a touch warmer. Off: the game's raw output, which looks washed out\n"
-          "on computer and phone screens.");
+  };
+  auto output_filter = [&] {
+    if (sizes.gameW && sizes.gameW >= sizes.displayW && sizes.gameH >= sizes.displayH) {
+      ImGui::TextDisabled("Window matches or downsamples the game frame.");
+      return;
+    }
     static const char* filters[] = {"Bilinear", "Snapdragon GSR 1", "AMD FSR 1.0", "MetalFX Spatial"};
     const int scaler = std::atoi(rex::cvar::GetFlagByName("gtav_native_upscaler").c_str());
     int filter = scaler == 3 ? 2 : scaler == 2 || (g_metal && scaler == -1) ? 1 : g_metal && scaler == 1 ? 3 : 0;
-    if (ImGui::Combo(wide("Display scaling", 240.0f), &filter, filters, g_metal ? 4 : 3)) {
+    if (ImGui::Combo(wide("Window filter", 260.0f), &filter, filters, g_metal ? 4 : 3)) {
       static constexpr const char* values[] = {"0", "2", "3", "1"};
       rex::cvar::SetFlagByName("gtav_native_upscaler", values[filter]);
       changed = true;
     }
+    if (ImGui::IsItemHovered())
+      ImGui::SetTooltip("Scales the final picture including the HUD when the window is larger than the game frame.");
     if (filter == 2) {
       int sharp = std::clamp(std::atoi(rex::cvar::GetFlagByName("gtav_native_fsr_sharpness").c_str()), 0, 100);
-      if (ImGui::SliderInt(wide("FSR sharpness", 240.0f), &sharp, 0, 100, "%d%%")) {
+      if (ImGui::SliderInt(wide("Window sharpness", 260.0f), &sharp, 0, 100, "%d%%")) {
         rex::cvar::SetFlagByName("gtav_native_fsr_sharpness", std::to_string(sharp));
         changed = true;
       }
-      ImGui::TextDisabled("FSR scales the finished picture. Set sharpness to 0 to disable RCAS.");
+      ImGui::TextDisabled("Set to 0 to turn off window sharpening.");
     }
+  };
+  auto picture = [&] {
+    check("Xbox 360 TV Look", "gtav_native_tv_look",
+          "The picture as the Xbox 360 showed it on a TV, which GTA V was made for: deep blacks and\n"
+          "shadows, richer colour, a touch warmer. Off: the game's raw output, which looks washed out\n"
+          "on computer and phone screens.");
 #if defined(__APPLE__)
     check("Auto HDR", "gtav_native_hdr",
           "On HDR screens (iPhone, MacBook Pro / XDR displays): the sun, sky, lights and reflections\n"
@@ -609,14 +629,13 @@ void Build(uint32_t fps, double frame_ms) {
           "Takes effect the next time the game starts.");
     const bool hdr = GetBool("gtav_native_hdr");
     if (hdr != hdr_started) ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Restart the game to apply.");
-    ImGui::BeginDisabled(!hdr);
+    if (!hdr) return;
     float peak = float(std::atof(rex::cvar::GetFlagByName("gtav_native_hdr_peak").c_str()));
     if (ImGui::SliderFloat(wide("HDR highlight brightness", 200.0f), &peak, 1.5f, 16.0f, "%.1fx")) {
       rex::cvar::SetFlagByName("gtav_native_hdr_peak", std::to_string(peak));
       changed = true;
     }
-    ImGui::EndDisabled();
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+    if (ImGui::IsItemHovered())
       ImGui::SetTooltip("Auto HDR: the brightest highlights, in multiples of the screen's normal white. The screen's\n"
                         "own limit at its current brightness also applies (lower brightness leaves more room).");
 #endif
@@ -626,7 +645,7 @@ void Build(uint32_t fps, double frame_ms) {
     static const double kScales[] = {0.75, 1.0, 1.25, 1.5, 1.75, 2.0};
     static const char* kNames[] = {"Faster (960x540)", "Xbox (1280x720)", "Sharper (1600x900)", "Best (1920x1080)",
                                    "2240x1260", "2560x1440"};
-    render_scale("Resolution", kScales, kNames, 6, 260.0f);
+    render_scale("Game resolution", kScales, kNames, 6, 260.0f);
   };
 #endif
 #if !GTAV_MENU_PHONE
@@ -636,7 +655,7 @@ void Build(uint32_t fps, double frame_ms) {
     static const double kScales[] = {0.75, 1.0, 1.25, 1.5, 2.0, 0.0};
     static const char* kNames[] = {"960x540 (faster)", "1280x720 (Xbox)", "1600x900", "1920x1080", "2560x1440",
                                    "Screen (the display's resolution)"};
-    render_scale("Resolution", kScales, kNames, 6, 260.0f);
+    render_scale("Game resolution", kScales, kNames, 6, 260.0f);
   };
 #endif
   auto pacing = [&] {
@@ -644,6 +663,7 @@ void Build(uint32_t fps, double frame_ms) {
           "Driving and flying are tuned for the Xbox's 30 fps: above it steering and handling get too fast.\n"
           "On: vehicles run at 30 fps, on foot the limit above applies.");
     check("VSync", "gtav_native_vsync", "Wait for the display refresh: no tearing, fps capped at the refresh rate.");
+    if (!GTAV_MENU_PHONE) ImGui::SameLine(230.f * g_scale);
     check("FPS counter", "gtav_native_fps", "Frames per second in the top-left corner.");
   };
   auto accuracy = [&] {
@@ -761,9 +781,16 @@ void Build(uint32_t fps, double frame_ms) {
   ImGui::Columns(2, "phone", false);
   presets();
   frame_rate();
+  renderer();
   anti_aliasing();
   metalfx();
+  output_filter();
+  generation();
   picture();
+    check("Bigger crosshair", "gtav_big_reticle",
+          "The weapon crosshair easier to see on a small screen: the Simple dot twice the size, the\n"
+          "Complex crosshair's lines thicker, both pure white and fully opaque.");
+
   pacing();
   ImGui::NextColumn();
   check("Touch controls", "gtav_touch_controls", "The on-screen gamepad (hidden while a controller is connected).");
@@ -785,55 +812,76 @@ void Build(uint32_t fps, double frame_ms) {
     shaders();
     ImGui::TextDisabled("Controller: RB + Back opens and closes this menu; D-pad + A to change, B to close.");
   }
-#else
-  presets();
-  ImGui::Separator();
-  frame_rate();
-  display_settings();
-  metalfx();
-  picture();
-  pacing();
-  ImGui::Separator();
-  ImGui::TextUnformatted("Accuracy");
-  accuracy();
-  ImGui::Separator();
-  ImGui::TextUnformatted("Textures");
-  textures();
-  ImGui::Separator();
-  ImGui::TextUnformatted("Keyboard and mouse");
-  if (ImGui::Button("Controls (keys, mouse, controller)...")) g_controls_open = true;
-  check("Mouse look", "mnk_mouse",
-        "The mouse turns the camera (right stick); the pointer is locked to the game window.\n"
-        "F1 (this menu) releases it.");
-  {
-    float sens = float(std::atof(rex::cvar::GetFlagByName("mnk_sensitivity").c_str()));
-    ImGui::SetNextItemWidth(200.0f * g_scale);
-    if (ImGui::SliderFloat("Mouse sensitivity", &sens, 0.1f, 5.0f, "%.2f")) {
-      rex::cvar::SetFlagByName("mnk_sensitivity", std::to_string(sens));
-      changed = true;
-    }
-  }
-  ImGui::TextDisabled("GTA V PC default keys: they switch with what you do (on foot, driving,\n"
-                      "flying, parachute, pause menu). Mouse wheel / 1-9: weapons, F5-F7: characters.\n"
-                      "F1 opens this menu, Esc is the game's pause.");
-  ImGui::Separator();
-  ImGui::TextUnformatted("Sound");
-  check("Stereo mix", "audio_force_stereo",
-        "On: the game's 5.1 mix is folded to stereo here (dialogue from the centre channel kept).\n"
-        "Off: 5.1 goes to the device when it reports more than 2 channels (real surround systems).\n"
-        "Takes effect the next time the game starts.");
-  ImGui::Separator();
-  language();
-  ImGui::Separator();
-  shaders();
-  ImGui::Separator();
-  ImGui::TextUnformatted("Problems?");
-  bug_report();
-  ImGui::Separator();
-  check("Touch controls", "gtav_touch_controls", "The on-screen gamepad (hidden while a controller is connected).");
-  ImGui::TextDisabled("Controller: RB + Back opens/closes this menu; D-pad + A to change, B to close.");
-#endif
   if (ImGui::CollapsingHeader("Local Xbox profile and achievements")) DrawAchievements(false);
+#else
+  if (ImGui::BeginTabBar("Settings tabs")) {
+    if (ImGui::BeginTabItem("Graphics")) {
+      ImGui::SeparatorText("Display");
+      renderer();
+      display_settings();
+      output_filter();
+      if (g_metal) ImGui::SeparatorText("3D scene");
+      metalfx();
+      ImGui::SeparatorText("Frame rate");
+      frame_rate();
+      generation();
+      pacing();
+      ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem("Advanced")) {
+      presets();
+      ImGui::SeparatorText("Color and lighting");
+      picture();
+      ImGui::SeparatorText("Rendering");
+      accuracy();
+      ImGui::SeparatorText("Textures");
+      textures();
+      ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem("Controls")) {
+      ImGui::SeparatorText("Keyboard and mouse");
+      if (ImGui::Button("Controls (keys, mouse, controller)...")) g_controls_open = true;
+      check("Mouse look", "mnk_mouse",
+            "The mouse turns the camera (right stick); the pointer is locked to the game window.\n"
+            "F1 (this menu) releases it.");
+      {
+        float sens = float(std::atof(rex::cvar::GetFlagByName("mnk_sensitivity").c_str()));
+        ImGui::SetNextItemWidth(200.0f * g_scale);
+        if (ImGui::SliderFloat("Mouse sensitivity", &sens, 0.1f, 5.0f, "%.2f")) {
+          rex::cvar::SetFlagByName("mnk_sensitivity", std::to_string(sens));
+          changed = true;
+        }
+      }
+      ImGui::TextDisabled("GTA V PC default keys: they switch with what you do (on foot, driving,\n"
+                          "flying, parachute, pause menu). Mouse wheel / 1-9: weapons, F5-F7: characters.\n"
+                          "F1 opens this menu, Esc is the game's pause.");
+      ImGui::SeparatorText("Controller and touch");
+      check("Touch controls", "gtav_touch_controls", "The on-screen gamepad (hidden while a controller is connected).");
+      ImGui::TextDisabled("Controller: RB + Back opens/closes this menu; D-pad + A to change, B to close.");
+      ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem("Game")) {
+      ImGui::SeparatorText("Interface and sound");
+      language();
+      check("Bigger crosshair", "gtav_big_reticle",
+              "The weapon crosshair easier to see on a small screen: the Simple dot twice the size, the\n"
+              "Complex crosshair's lines thicker, both pure white and fully opaque.");
+      check("Stereo mix", "audio_force_stereo",
+            "On: the game's 5.1 mix is folded to stereo here (dialogue from the centre channel kept).\n"
+            "Off: 5.1 goes to the device when it reports more than 2 channels (real surround systems).\n"
+            "Takes effect the next time the game starts.");
+      if (ImGui::CollapsingHeader("Local Xbox profile and achievements")) DrawAchievements(false);
+      ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem("Diagnostics")) {
+      shaders();
+      ImGui::SeparatorText("Bug report");
+      bug_report();
+      ImGui::EndTabItem();
+    }
+    ImGui::EndTabBar();
+  }
+#endif
   if (changed) SaveSettings();
   ImGui::End();
 #if !GTAV_MENU_PHONE
@@ -938,7 +986,7 @@ void QueueAchievementNotice(std::string title, uint32_t gamerscore) {
                                  "  (" + std::to_string(gamerscore) + " G)");
 }
 
-ImDrawData* Frame(uint32_t w, uint32_t h, uint32_t fps, double frame_ms, uint32_t pending_shaders) {
+ImDrawData* Frame(uint32_t w, uint32_t h, uint32_t fps, double frame_ms, uint32_t pending_shaders, FrameSizes sizes) {
   const bool touch_overlay = touch::Visible();
   std::string notice, achievement_notice;
   {
@@ -993,7 +1041,7 @@ ImDrawData* Frame(uint32_t w, uint32_t h, uint32_t fps, double frame_ms, uint32_
     io.Fonts->GetTexDataAsRGBA32(&pixels, &fw, &fh);
   }
   ImGui::NewFrame();
-  if (panel == Panel::kSettings) Build(fps, frame_ms);
+  if (panel == Panel::kSettings) Build(fps, frame_ms, sizes);
   if (panel == Panel::kGuide) BuildGuide(opening);
   if (touch_overlay) touch::Draw(ImGui::GetForegroundDrawList(), float(w), float(h));
   if (!notice.empty()) {

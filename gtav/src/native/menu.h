@@ -40,7 +40,10 @@ void TestSet(const std::string& name, const std::string& value);
 // Render thread. Builds the menu for a display of w x h pixels when it is open; null when closed.
 // `fps` is the presented rate over the last second, `frame_ms` the average time per frame.
 // `pending_shaders`: shaders still compiling (first launch); shown as a status line while non-zero.
-ImDrawData* Frame(uint32_t w, uint32_t h, uint32_t fps, double frame_ms, uint32_t pending_shaders = 0);
+struct FrameSizes {
+  uint32_t sceneW = 0, sceneH = 0, gameW = 0, gameH = 0, displayW = 0, displayH = 0;
+};
+ImDrawData* Frame(uint32_t w, uint32_t h, uint32_t fps, double frame_ms, uint32_t pending_shaders = 0, FrameSizes sizes = {});
 
 // The font atlas (RGBA8) for the backend's upload; true once, the first time the menu opens.
 bool TakeFontAtlas(const uint8_t** pixels, int* width, int* height);

@@ -135,8 +135,12 @@ float4 PSMain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         float hud = 0.0;
         if (g_Push.SourceMinusDest.x != 0) {
             float3 scene = g_Textures[g_Push.SourceMinusDest.x].SampleLevel(g_Samplers[g_Push.SamplerIndex], uv, 0).rgb;
-            // Compare matching samples. GSR sharpening must not mark scene edges as HUD.
-            float3 d = abs(saturate(source) - saturate(scene));
+            // Compare the same instant, before scaling. Motion between the
+            // midpoint and the real frame otherwise dims highlights every other frame.
+            uint frontIndex = g_Push.Mode >> 8;
+            float3 front = source;
+            if (frontIndex) front = g_Textures[frontIndex].SampleLevel(g_Samplers[g_Push.SamplerIndex], uv, 0).rgb;
+            float3 d = abs(saturate(front) - saturate(scene));
             hud = saturate(max(d.r, max(d.g, d.b)) * 12.0 - 0.25);
         }
         // By the brightest channel, not luminance: a yellow sun, red tail lights and neon are as

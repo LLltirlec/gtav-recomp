@@ -1,5 +1,6 @@
 // AMD FidelityFX FSR 2.3.4 and 3.1.6 on Metal. The game's own tone mapping follows this pass.
 #include "metalfx.h"
+#include "shaders/visibility.h"
 #import <Metal/Metal.h>
 #include <rex/logging.h>
 #include <cmath>
@@ -34,51 +35,6 @@ kernel void CS(texture2d<float, access::read> color [[texture(0)]],
 }
 )FSR";
 
-// The game supplies rigid transforms, but no per-bone motion. Reject history
-// where a moving silhouette covers the background or reveals a new surface.
-// Compare in unjittered coordinates, with motion in current-to-previous pixels.
-constexpr char visibility[] = R"FSR(
-#include <metal_stdlib>
-using namespace metal;
-kernel void CS(depth2d<float> depth [[texture(0)]], texture2d<float> motion [[texture(1)]],
-               texture2d<float> previous [[texture(2)]], texture2d<float, access::write> current [[texture(3)]],
-               texture2d<float, access::write> mask [[texture(4)]], texture2d<float> color [[texture(5)]],
-               constant float4& shift [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
-    float z = depth.read(p);
-    float3 rgb = max(color.read(p).rgb, 0.f);
-    float luma = log2(0.01f + dot(rgb, float3(0.2126f,0.7152f,0.0722f)));
-    current.write(float4(z, luma, 0, 0), p);
-    float2 pos = float2(p) + 0.5f + motion.read(p).xy + shift.xy;
-    float2 size = float2(previous.get_width(), previous.get_height());
-    float reactive = 1.f;
-    if (shift.z == 0 && all(pos >= 0.f) && all(pos < size)) {
-        float2 old = previous.read(uint2(pos)).xy;
-        float change = abs(old.x - z) / max(max(old.x, z), 1e-5f);
-        // Ignore small depth changes from camera translation. Large changes
-        // take precedence over color similarity at the edge of a silhouette.
-        // A jittered edge can straddle two texels even with a static camera.
-        // Look for the same surface inside the reprojected bilinear footprint
-        // before rejecting its history. Do not average foreground/background Z.
-        if (change > 0.015f) {
-            int2 origin = int2(floor(pos - 0.5f));
-            for (int i = 0; i < 4; ++i) {
-                int2 q = clamp(origin + int2(i & 1, i >> 1), int2(0), int2(size) - 1);
-                float2 sampleData = previous.read(uint2(q)).xy;
-                float relative = abs(sampleData.x - z) / max(max(sampleData.x, z), 1e-5f);
-                if (relative < change) {
-                    old = sampleData;
-                    change = relative;
-                }
-            }
-        }
-        reactive = smoothstep(0.10f, 0.35f, change);
-        float contrast = smoothstep(0.8f, 2.5f, abs(luma - old.y));
-        reactive = max(reactive, contrast * smoothstep(0.015f, 0.10f, change));
-    }
-    mask.write(float4(reactive), p);
-}
-)FSR";
-
 struct Constants {
   int render[2], maximum[2], display[2], input[2], mip[2], level, frame;
   float projection[4], jitter[2], motion[2], scale[2], cancellation[2];
@@ -96,7 +52,7 @@ static_assert(sizeof(Constants3) == 160);
 using Texture = id<MTLTexture>;
 struct State {
   id<MTLDevice> device;
-  id<MTLComputePipelineState> pipelines[7];
+  id<MTLComputePipelineState> pipelines[7], sharpen;
   bool fsr3 = false;
   id<MTLSamplerState> linear;
   Texture vectors[2], history[2], locks[2], luma[2];
@@ -124,6 +80,11 @@ struct State {
         return false;
       }
     }
+    NSError* error = nil;
+    auto library = [gpu newLibraryWithSource:[NSString stringWithUTF8String:rcas] options:nil error:&error];
+    auto function = [library newFunctionWithName:@"CS"];
+    if (function) sharpen = [gpu newComputePipelineStateWithFunction:function error:&error];
+    if (!sharpen) REXLOG_WARN("[fsr] RCAS unavailable: {}", error.localizedDescription.UTF8String ?: "missing CS");
     auto sampler = [MTLSamplerDescriptor new];
     sampler.minFilter = sampler.magFilter = MTLSamplerMinMagFilterLinear;
     if (fsr3) sampler.mipFilter = MTLSamplerMipFilterNearest;
@@ -262,6 +223,19 @@ bool FsrScale(plume::RenderCommandList* list, const TemporalInputs& in, bool fsr
     [enc dispatchThreads:MTLSizeMake(x,y,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
     [enc endEncoding];
   };
+  // Both accumulation passes store unsharpened HDR RGB in the history.
+  // Read that surface for RCAS, keeping the filter out of the feedback loop.
+  auto sharpen = [&] {
+    if (!s.sharpen || in.sharpness <= 0) return;
+    auto e = [cb computeCommandEncoder];
+    const float config[4] = {std::exp2(2.f * (in.sharpness - 1.f)), 0, 0, 0};
+    [e setComputePipelineState:s.sharpen];
+    [e setBytes:&c length:sizeof(c) atIndex:1];
+    [e setBytes:config length:sizeof(config) atIndex:2];
+    [e setTexture:s.zero atIndex:0]; [e setTexture:s.history[cur] atIndex:1];
+    [e setTexture:out atIndex:12];
+    dispatch(e,ow,oh);
+  };
   auto enc = begin(0);
   const float shift[] = {s.lastX - in.jitter_x, s.lastY - in.jitter_y, reset ? 1.f : 0.f, 0};
   [enc setBytes:shift length:sizeof(shift) atIndex:0];
@@ -319,6 +293,7 @@ bool FsrScale(plume::RenderCommandList* list, const TemporalInputs& in, bool fsr
     [enc setTexture:color atIndex:8]; [enc setTexture:s.history[cur] atIndex:12];
     [enc setTexture:out atIndex:13]; [enc setTexture:s.newLocks atIndex:14];
     dispatch(enc,ow,oh);
+    sharpen();
     ++s.frame;
     return true;
   }
@@ -360,6 +335,7 @@ bool FsrScale(plume::RenderCommandList* list, const TemporalInputs& in, bool fsr
   [enc setTexture:s.luma[cur] atIndex:16];
   [enc dispatchThreadgroups:MTLSizeMake((ow+7)/8,(oh+7)/8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
   [enc endEncoding];
+  sharpen();
   ++s.frame;
   return true;
 }

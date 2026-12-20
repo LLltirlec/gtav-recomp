@@ -105,7 +105,7 @@ def write_macos(out_dir, hooks, imports, bridge, cc):
         sdk_name = os.environ.get("GTAV_STUB_SDK", "macosx")
         sdk = subprocess.run(["xcrun", "--sdk", sdk_name, "--show-sdk-path"], capture_output=True, text=True,
                              check=True).stdout.strip()
-        target = ["-target", "arm64-apple-ios17.0"] if sdk_name == "iphoneos" else ["-arch", "arm64"]
+        target = ["-target", "arm64-apple-ios17.0"] if sdk_name == "iphoneos" else ["-target", "arm64-apple-macos15.0"]
         subprocess.run([cc, "-dynamiclib"] + target + ["-isysroot", sdk, "-install_name",
                         "@rpath/gtav_game.dylib", asm, "-o", stub], check=True)
 

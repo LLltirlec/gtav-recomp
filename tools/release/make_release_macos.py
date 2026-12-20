@@ -40,6 +40,9 @@ from make_release import (FFMPEG_NOTICE, FORBIDDEN_EXT, MARKER, SDK_THIRDPARTY, 
                           find_license, header_notice)
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tools/metal"))
+import fsr4_assets  # noqa: E402
+
 BUILD = REPO / "build" / "release-mac" / "gtav-fast"
 LAUNCHER = REPO / "build" / "release-mac" / "launcher" / "GTAV.app"
 SDK = REPO / "rexglue-sdk"
@@ -217,6 +220,11 @@ def main():
         strip_files.append(tracy.name)
     for src, rel, exe in files:
         copy(src, pkg / rel, exe)
+    if not (BUILD / "fsr4-headers/fsr411_runtime.h").is_file():
+        sys.exit("FSR4Mac runtime missing from release build")
+    archive = Path(os.environ.get("GTAV_FSR4_ARCHIVE", REPO / "build/fsr/FSR4-Mac-v5.0.zip"))
+    # Only the .bin files extracted from this pinned archive are model weights.
+    model_files = fsr4_assets.prepare(archive, pkg / "fsr4")
     copy(Path(a.expected), pkg / "tools/game_dll/expected.txt")
     # simde (MIT): the SSE-on-NEON headers the generated code compiles against, as in the SDK build.
     shutil.copytree(SDK / "thirdparty" / "simde" / "simde", pkg / "tools/game_dll/fs/include/simde",
@@ -273,7 +281,8 @@ def main():
 
     if not a.allow_newer_os:
         check_macho(app, ios_dir)
-    bad = [p for p in out.rglob("*") if p.is_file() and p.suffix.lower() in FORBIDDEN_EXT]
+    bad = [p for p in out.rglob("*") if p.is_file() and p.suffix.lower() in FORBIDDEN_EXT
+           and not (p.suffix == ".bin" and p in model_files)]
     if bad:
         sys.exit("forbidden files in release:\n" + "\n".join(str(p) for p in bad))
 

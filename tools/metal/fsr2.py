@@ -77,6 +77,13 @@ def generate(name_prefix, version, passes):
     use_depth_buffer(gpu / name_prefix / f'ffx_{name_prefix}_callbacks_hlsl.h')
     if name_prefix == 'fsr2':
         smooth_diagonals(gpu / 'fsr2/ffx_fsr2_upsample.h')
+        header = gpu / 'fsr2/ffx_fsr2_callbacks_hlsl.h'
+        header.write_text(header.read_text().replace('r_rcas_input[iPxPos]', 'r_rcas_input[clamp(iPxPos, 0, iDisplaySize - 1)]'))
+        shader = path / 'ffx_fsr2_rcas_pass.hlsl'
+        shader.write_text(shader.read_text().split('#ifndef FFX_FSR2_THREAD_GROUP_WIDTH')[0] + '''
+[numthreads(8,8,1)]
+void CS(uint2 p : SV_DispatchThreadID) { CurrFilter(p); }
+''')
     else:
         adapt_pyramid(path / 'ffx_fsr3upscaler_shading_change_pyramid_pass.hlsl')
     flags = ['-DFFX_GPU=1', '-DFFX_HLSL=1', '-DFFX_HALF=0']
@@ -106,7 +113,7 @@ with tempfile.TemporaryDirectory() as tmp:
     path = base / 'internal/shaders'
     for folder in ('api/internal/gpu', 'upscalers/fsr3/include/gpu', 'upscalers/fsr3/internal/shaders'):
         shutil.copytree(sdk / folder, Path(tmp) / folder)
-    fsr2 = generate('fsr2', '2.3.4', ['reconstruct_previous_depth', 'depth_clip', 'lock', 'accumulate'])
+    fsr2 = generate('fsr2', '2.3.4', ['reconstruct_previous_depth', 'depth_clip', 'lock', 'accumulate', 'rcas'])
     fsr3 = generate('fsr3upscaler', '3.1.6', ['prepare_inputs', 'shading_change_pyramid', 'shading_change',
                                               'prepare_reactivity', 'luma_instability', 'accumulate'])
     (dest / 'passes.inc').write_text(fsr2)

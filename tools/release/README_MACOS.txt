@@ -44,6 +44,10 @@ First run
 5. Press Play. The first minutes of play translate shaders in the background; some objects can be
    missing until their shader is ready. They are kept in the game folder (data/spirv) for later.
 
+On macOS 26 and later, select Metal under F1 > Graphics for FSR 4 and MetalFX
+frame interpolation on supported GPUs. GTAV.app includes the FSR 4 models.
+Install and Play restore missing model files without a network connection.
+
 Later runs: opening GTAV.app starts the game directly. Hold Option while opening it to get the
 setup window again (for example after moving your discs, or to repair the install).
 F1 in game opens the settings menu (fullscreen, resolution, frame rate limit, VSync, controls,

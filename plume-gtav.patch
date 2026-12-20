@@ -269,7 +269,7 @@ index 5eca601..9bb5961 100644
 +            { arrayIndex, arraySize },
              mapTextureSwizzleChannels(desc.componentMapping)
          );
-@@ -1360,6 +1403,31 @@ namespace plume {
+@@ -1360,6 +1403,48 @@ namespace plume {
 
          NS::Error *error = nullptr;
 -        const dispatch_data_t dispatchData = dispatch_data_create(data, size, dispatch_get_main_queue(), ^{});
@@ -277,7 +277,20 @@ index 5eca601..9bb5961 100644
 +        if (size < 4 || memcmp(data, "MTLB", 4) != 0) {
 +            NS::String *source = NS::String::alloc()->init(const_cast<void *>(data), size, NS::UTF8StringEncoding, false);
 +            MTL::CompileOptions *options = MTL::CompileOptions::alloc()->init();
-+            options->setLanguageVersion(MTL::LanguageVersion3_0);
++            auto version = MTL::LanguageVersion3_0;
++#if TARGET_OS_OSX
++            // SPIRV-Cross translates the guest's "main" to main0 using MSL 3.0.
++            // Keep its driver cache across upgrades. A language change forces
++            // thousands of recompiles including shaders first seen during play.
++            if (entryPointName && strcmp(entryPointName, "main0") != 0) {
++                const auto os = NS::ProcessInfo::processInfo()->operatingSystemVersion();
++                if (os.majorVersion >= 26 && device->mtl->supportsFamily(MTL::GPUFamilyMetal4))
++                    version = os.majorVersion >= 27 ? MTL::LanguageVersion4_1 : MTL::LanguageVersion4_0;
++                else if (os.majorVersion >= 15)
++                    version = MTL::LanguageVersion3_2;
++            }
++#endif
++            options->setLanguageVersion(version);
 +            // gtav (testing): GTAV_METAL_SAFE_MATH=1 compiles with IEEE semantics (NaN and infinities kept).
 +            static const bool safe_math = getenv("GTAV_METAL_SAFE_MATH") != nullptr;
 +            if (safe_math) {
@@ -285,6 +298,10 @@ index 5eca601..9bb5961 100644
 +                options->setMathFloatingPointFunctions(MTL::MathFloatingPointFunctionsPrecise);
 +            }
 +            library = device->mtl->newLibrary(source, options, &error);
++            if (!library && version != MTL::LanguageVersion3_0) {
++                options->setLanguageVersion(MTL::LanguageVersion3_0);
++                library = device->mtl->newLibrary(source, options, &error);
++            }
 +            options->release();
 +            source->release();
 +            if (library == nullptr) {

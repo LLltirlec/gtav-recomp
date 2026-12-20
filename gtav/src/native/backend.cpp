@@ -259,7 +259,9 @@ REXCVAR_DEFINE_INT32(gtav_native_metalfx_aa, GTAV_METALFX_AA_DEFAULT, "GTAV",
                      "(the screen's MetalFX upscale of the finished frame still applies); 9: the Xbox's 720p "
                      "upscaled to the render scale; 10-11: as 1 and 9 with Snapdragon GSR 2 (cheaper); 12-14: GSR 2 "
                      "at 2-4's sizes; 15: spatial from 720p; 16-19: FSR 2, "
-                     "20-23: FSR 4 Lite, 24-27: FSR 4 Full, 28-31: FSR 3");
+                     "20-23: FSR 4 Lite, 24-27: FSR 4 Full, 28-31: FSR 3, 32-35: FSR 2/3/4 Lite/4 Full Native AA");
+REXCVAR_DEFINE_INT32(gtav_native_fsr_scene_sharpness, 50, "GTAV",
+                     "AMD RCAS before post-processing and HUD for FSR 2/3/4, 0-100. Live");
 REXCVAR_DEFINE_INT32(gtav_native_fsr_sharpness, 50, "GTAV",
                      "AMD FSR 1.0 RCAS sharpness from 0 (off) to 100 (maximum)");
 REXCVAR_DEFINE_BOOL(gtav_native_tv_look, false, "GTAV",
@@ -917,6 +919,34 @@ class SpirvPreload {
   // needs CPU time for the world. TakeShader can still claim any pending file.
   void EnterWorld() { in_world_.store(true, std::memory_order_relaxed); }
 
+  // Claim this frame's shaders before speculative work. The render thread
+  // can still compile a pending shader itself, but two helpers can now work
+  // on upcoming draws while it waits for the first cold shader.
+  void Prioritize(const FramePacket& frame) {
+    if (!pending_work_.load(std::memory_order_acquire)) return;
+    std::vector<std::string> names;
+    auto request = [&](uint64_t hash, bool pixel) {
+      if (!hash || !requested_[pixel].insert(hash).second) return;
+      names.push_back(fmt::format("{}_{:016X}", pixel ? "ps" : "vs", hash));
+    };
+    for (const auto& draw : frame.draws) {
+      request(draw.vs_hash, false);
+      request(draw.ps_hash, true);
+    }
+    if (names.empty()) return;
+    const bool legacy = !REXCVAR_GET(gtav_native_compile);
+    std::lock_guard lock(mutex_);
+    for (const auto& name : names) {
+      FindSpirvCacheStem(name, legacy, [&](const std::string& stem) {
+        auto file = stem + ".spv";
+        if (!names_.contains(file)) return false;
+        if (files_.contains(file)) urgent_.push_back(std::move(file));
+        return true;
+      });
+    }
+    if (!urgent_.empty()) cv_.notify_all();
+  }
+
   void Start(const std::string& dir, RenderDevice* device) {
     std::call_once(started_, [&] {
       std::thread([this, dir, device] {
@@ -951,6 +981,7 @@ class SpirvPreload {
           std::lock_guard lock(mutex_);
           for (const auto& [name, data] : files_)
             if (name.size() > 4 && name.compare(name.size() - 4, 4, ".spv") == 0) pending_.push_back(name);
+          pending_work_.store(!pending_.empty(), std::memory_order_release);
         }
         auto created = std::make_shared<std::atomic<size_t>>(0);
         auto workers = std::make_shared<std::atomic<int>>(3);
@@ -962,14 +993,28 @@ class SpirvPreload {
             SetThreadPriority(GetCurrentThread(), -1);  // THREAD_PRIORITY_BELOW_NORMAL
 #endif
             for (;;) {
-              if (i && in_world_.load(std::memory_order_relaxed)) break;
               std::string name;
               std::vector<uint8_t> data;
               {
-                std::lock_guard lock(mutex_);
-                while (!pending_.empty() && name.empty()) {
-                  std::string n = std::move(pending_.back());
-                  pending_.pop_back();
+                std::unique_lock lock(mutex_);
+                while (name.empty()) {
+                  if (pending_.empty()) {
+                    pending_work_.store(false, std::memory_order_release);
+                    cv_.notify_all();
+                    break;
+                  }
+                  if (i && urgent_.empty() && in_world_.load(std::memory_order_relaxed)) {
+                    cv_.wait(lock, [&] { return !urgent_.empty() || pending_.empty(); });
+                    continue;
+                  }
+                  std::string n;
+                  if (!urgent_.empty()) {
+                    n = std::move(urgent_.front());
+                    urgent_.pop_front();
+                  } else {
+                    n = std::move(pending_.back());
+                    pending_.pop_back();
+                  }
                   auto it = files_.find(n);
                   if (it == files_.end()) continue;  // the renderer took it first
                   data = std::move(it->second);
@@ -1054,6 +1099,9 @@ class SpirvPreload {
   std::unordered_map<std::string, std::vector<uint8_t>> files_;
   std::unordered_set<std::string> names_;  // every file in the folder, also after Take
   std::vector<std::string> pending_;         // .spv files the workers have not created yet
+  std::deque<std::string> urgent_;
+  std::unordered_set<uint64_t> requested_[2];  // render thread only
+  std::atomic<bool> pending_work_{false};
   std::unordered_set<std::string> creating_;
   std::unordered_map<std::string, std::unique_ptr<RenderShader>> modules_;
   std::unordered_set<std::string> depth_writers_;  // modules_ whose shader writes depth
@@ -3045,9 +3093,12 @@ struct Backend::Impl {
     bool spatial = false;
     // Presets 10-14: Snapdragon GSR 2 (native_gsr2.hlsl) in place of MetalFX's temporal scaler.
     bool fsr = false, fsr4 = false;
+    bool fsr4Lite() const { return (preset >= 20 && preset <= 23) || preset == 34; }
+    bool fsr4Ultra() const { return preset == 23 || preset == 27; }
+    bool fsr3() const { return (preset >= 28 && preset <= 31) || preset == 33; }
     const char* fsrName() const {
-      if (preset >= 28) return "AMD FSR 3.1.6";
-      return fsr4 ? (preset < 24 ? "FSR 4.1.2 Lite" : "FSR 4.1.1 Full") : "AMD FSR 2.3.4";
+      if (fsr3()) return "AMD FSR 3.1.6";
+      return fsr4 ? (fsr4Lite() ? "FSR 4.1.2 Lite" : "FSR 4.1.1 Full") : "AMD FSR 2.3.4";
     }
     int phases = 8;
     bool gsr2 = false;
@@ -3509,13 +3560,14 @@ struct Backend::Impl {
     in.depth_reversed = true;  // GTA V: near is 1 (GEQUAL tests, depth cleared to 0)
     if (taa_debug == 1) in.reset = true;
     in.auto_exposure = taa_debug != 3;
+    in.sharpness = std::clamp(REXCVAR_GET(gtav_native_fsr_scene_sharpness), 0, 100) * 0.01f;
     if (taa_debug == 2) {
       Transition(list, scene->texture.get(), RenderTextureLayout::COPY_SOURCE);
       Transition(list, taa.output.get(), RenderTextureLayout::COPY_DEST);
       RenderBox sbox(0, 0, int32_t(w), int32_t(h));
       list->copyTextureRegion(RenderTextureCopyLocation::Subresource(taa.output.get()),
                               RenderTextureCopyLocation::Subresource(scene->texture.get()), 0, 0, 0, &sbox);
-    } else if (taa.fsr4 && metalfx::Fsr4Scale(list, in, taa.preset < 24, (taa.preset & 3) == 3)) {
+    } else if (taa.fsr4 && metalfx::Fsr4Scale(list, in, taa.fsr4Lite(), taa.fsr4Ultra())) {
       // The runtime has encoded the scene directly into taa.output.
     } else if (taa.fsr) {
       if (taa.fsr4) {
@@ -3524,12 +3576,12 @@ struct Backend::Impl {
         taa.logged = 0;
         // This frame was already rendered at 1/3 resolution. Resolve it
         // directly and start FSR 2 at Quality on the next frame.
-        if ((taa.preset & 3) == 3) {
+        if (taa.fsr4Ultra()) {
           InvalidateDrawState();
           return scene;
         }
       }
-      const bool fsr3 = taa.preset >= 28;
+      const bool fsr3 = taa.fsr3();
       if (!metalfx::FsrScale(list, in, fsr3, taa.near_plane, taa.far_plane, taa.fov, taa.phases)) {
         taa.failed = true;
         REXLOG_WARN("{} temporal reconstruction failed, disabling until preset changes", taa.fsrName());
@@ -3607,6 +3659,7 @@ struct Backend::Impl {
   } hdr_copies[Backend::kFramesInFlight];
   struct FrameGenState {
     size_t hudless_command = ~size_t(0);
+    uint32_t with_hud = 0;
     std::unique_ptr<RenderTexture> output;
     uint32_t output_descriptor = 0, output_width = 0, output_height = 0;
     RenderFormat output_format = RenderFormat::UNKNOWN;
@@ -3707,7 +3760,13 @@ struct Backend::Impl {
     in.delta_time = delta_time;
     in.near_plane = taa.near_plane, in.far_plane = taa.far_plane;
     in.fov_degrees = taa.fov, in.aspect = taa.aspect;
-    in.reset = taa.reset;
+    in.reset = taa.reset || fg.age == 1;
+    if (!fg.amd && taa.has_view_inverse && MatInvert(taa.view_inverse, in.world_to_view)) {
+      // The game's row-vector matrices are already in column-vector memory order.
+      MatMul(taa.view_inverse, taa.vp, in.view_to_clip);
+      in.has_matrices = std::all_of(in.view_to_clip, in.view_to_clip + 16, [](float v) { return std::isfinite(v); }) &&
+                        std::abs(in.view_to_clip[15]) < 0.05f && std::abs(std::abs(in.view_to_clip[11]) - 1.f) < 0.05f;
+    }
     in.depth_reversed = true;
     const char* provider = fg.amd ? "AMD FSR" : "MetalFX";
     if (!(fg.amd ? metalfx::FsrInterpolate(list, in) : metalfx::Interpolate(list, in))) {
@@ -9127,6 +9186,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   s.frame++;
   s.fg.requested = s.fg.captured = false;
   s.guest_frame = f.index;
+  if (g_metal) g_spirv_preload.Prioritize(f);
   s.PreHash();
   setup_mark("prehash");
   if (int threads = REXCVAR_GET(gtav_native_convert_threads); threads > 0 && !s.converter_pool)
@@ -9277,12 +9337,13 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   static constexpr float kTaaScale[20] = {1.0f, 1.0f, 0.8f, 0.6f, 0.5f, 0.8f, 0.6f, 0.5f,
                                           1.0f, 0.0f, 1.0f, 0.0f, 0.8f, 0.6f, 0.5f, 0.0f,
                                           1.f/1.5f, 1.f/1.7f, 0.5f, 1.f/3.f};
-  const int32_t taa_preset = std::clamp(REXCVAR_GET(gtav_native_metalfx_aa), 0, 31);
-  const bool wantsFsr4 = taa_preset >= 20 && taa_preset <= 27;
+  const int32_t taa_preset = std::clamp(REXCVAR_GET(gtav_native_metalfx_aa), 0, 35);
+  auto isFsr4 = [](int p) { return (p >= 20 && p <= 27) || p == 34 || p == 35; };
+  const bool wantsFsr4 = isFsr4(taa_preset);
   if (s.taa.preset != taa_preset) {
     // Keep compiled Metal pipelines across FSR 4 quality changes. The reset
     // below invalidates history, and the runtime tracks the selected model.
-    if (s.taa.preset >= 20 && s.taa.preset <= 27 && (!wantsFsr4 || metalfx::Fsr4Issue())) metalfx::ReleaseFsr4();
+    if (isFsr4(s.taa.preset) && (!wantsFsr4 || metalfx::Fsr4Issue())) metalfx::ReleaseFsr4();
     s.taa.fsr4 = wantsFsr4 && !metalfx::Fsr4Issue();
     if (wantsFsr4 && !s.taa.fsr4)
       REXLOG_WARN("[fsr4] {} Using FSR 2.", metalfx::Fsr4Issue());
@@ -9303,8 +9364,8 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   // 230.4 and a dark line ran across the screen there when looking down in the sun.
   // The FSR upscalers share the four quality ratios.
   // Do not cold-start FSR 2 at 3x after an unavailable Ultra Performance model.
-  const bool ultraFallback = wantsFsr4 && !s.taa.fsr4 && (taa_preset & 3) == 3;
-  const int scaleIndex = ultraFallback ? 16 : taa_preset >= 16 ? 16 + (taa_preset & 3) : taa_preset;
+  const bool ultraFallback = !s.taa.fsr4 && s.taa.fsr4Ultra();
+  const int scaleIndex = taa_preset >= 32 ? 1 : ultraFallback ? 16 : taa_preset >= 16 ? 16 + (taa_preset & 3) : taa_preset;
   s.taa.scene_scale = !s.taa.active   ? s.rs
                       : kTaaScale[scaleIndex] == 0.0f ? std::min(1.0f, s.rs)
                                         : std::max(1.0f, std::round(kTaaScale[scaleIndex] * s.rs * 16.0f)) / 16.0f;
@@ -9318,8 +9379,8 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
     const uint32_t phase = uint32_t(s.frame % s.taa.phases) + 1;
     s.taa.jitter[0] = s.taa.spatial ? 0.0f : Impl::Halton(phase, 2) - 0.5f;
     s.taa.jitter[1] = s.taa.spatial ? 0.0f : Impl::Halton(phase, 3) - 0.5f;
-    if (s.taa.fsr) {
-      // The projection uses guest pixels. AMD expects a subpixel offset in render pixels.
+    if (!s.taa.gsr2 && !s.taa.spatial) {
+      // Both MetalFX and FSR take jitter in render pixels. The projection uses guest pixels.
       for (float& offset : s.taa.jitter) offset /= s.taa.scene_scale;
     }
     for (size_t ci = 0; ci < f.commands.size(); ci++) {
@@ -9643,6 +9704,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
     if (lost)
       REXLOG_INFO("[native] frame {} shown with missing draws ({} so far)", f.index, ++s.shown_with_holes);
     *front_descriptor = r->descriptor;
+    s.fg.with_hud = r->descriptor;
     return r->texture.get();
   }
   s.fg.captured = false;
@@ -9842,10 +9904,22 @@ void Backend::Blit(RenderCommandList* list, uint32_t descriptor, RenderFormat ta
                    float scale, bool hudless) {
   const auto& fg = impl_->fg;
   const uint32_t hud = hudless && fg.captured ? impl_->hdr_copies[impl_->slot].descriptor : 0;
+  // PSMain uses the low byte for flags. For an interpolated or scaled
+  // picture compare HUD samples from the same real frame on both sides.
+  static_assert(kTextureDescriptors <= (1u << 24));
+  if (hud && descriptor != fg.with_hud) mode |= fg.with_hud << 8;
   impl_->BlitTo(list, descriptor, target_format, false, mode, scale, hud);
 }
 
 void Backend::SetHudlessForHdr(bool on) { impl_->fg.for_hdr = on; }
+
+void Backend::GetFrameSizes(uint32_t& sw, uint32_t& sh, uint32_t& fw, uint32_t& fh) const {
+  const auto& s = *impl_;
+  fw = s.front_w;
+  fh = s.front_h;
+  sw = s.taa.active ? s.taa.width : fw;
+  sh = s.taa.active ? s.taa.height : fh;
+}
 
 bool Backend::SceneThisFrame() const { return impl_->taa.camera; }
 

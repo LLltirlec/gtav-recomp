@@ -20,6 +20,10 @@ MAC="-DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPL
 SDK=$R/rexglue-sdk/out/install/mac-rel
 # Always fresh trees: a tree first configured against another SDK keeps that SDK's libraries in its
 # cache (find_library) and once shipped a gtav_fast that rendered the lit world flat grey.
+if [ "$(xcrun --sdk macosx --show-sdk-version | cut -d. -f1)" -lt 27 ]; then
+  echo "macOS releases require SDK 27+ (deployment target remains 15.0)." >&2
+  exit 1
+fi
 B=$R/build/release-mac
 rm -rf "$B"
 mkdir -p "$B"

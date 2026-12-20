@@ -101,6 +101,7 @@ class Backend {
   // Auto HDR: take the frame's HUD-less copy (as frame generation does) also without frame generation.
   void SetHudlessForHdr(bool on);
   // This frame drew the 3D world (its camera was found): not a logo, video or loading screen.
+  void GetFrameSizes(uint32_t& sw, uint32_t& sh, uint32_t& fw, uint32_t& fh) const;
   bool SceneThisFrame() const;
 
   // Ambient bars: shrinks `descriptor` into a tiny target of the backend's (binding its framebuffer:

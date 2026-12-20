@@ -4,13 +4,16 @@
 #include <rex/logging.h>
 
 #if GTAV_HAVE_FSR4 && defined(__arm64__)
+#include "metal4.h"
 #include <fsr411_runtime.h>
 #include <atomic>
 
 namespace gtav::native::metalfx {
 namespace {
 std::filesystem::path FindAssets() {
-  for (const auto& root : {ExeDir() / "fsr4",
+  const char* home = std::getenv("HOME");
+  auto support = home ? std::filesystem::path(home) / "Library/Application Support/GTAV Recomp/fsr4" : ExeDir() / "fsr4";
+  for (const auto& root : {ExeDir() / "fsr4", support,
                            std::filesystem::path("/Applications/FSR4Mac.app/Contents/Resources/NativeRuntime")}) {
     std::error_code ec;
     if (std::filesystem::is_regular_file(root / "build/runtime-msl-v1", ec) &&
@@ -37,7 +40,7 @@ std::atomic<bool> failed{false};
 
 const char* Fsr4Issue() {
   if (@available(macOS 26.0, *)) {
-    if (Assets().empty()) return "FSR4Mac v5.0 assets missing. Install the models and restart.";
+    if (Assets().empty()) return "Install FSR4Mac models in ~/Library/Application Support/GTAV Recomp/fsr4 and restart.";
     if (failed) return "FSR 4 failed to encode. See gtav.log. Change preset to retry.";
     return nullptr;
   }
@@ -75,6 +78,8 @@ bool Fsr4Scale(plume::RenderCommandList* list, const TemporalInputs& in, bool li
     fsr411::Options options;
     options.allowCompile = false;  // packaged graphs only, no command-line tools
     options.modelLite = lite;
+    options.rcas = in.sharpness > 0;
+    options.sharpness = in.sharpness;
     options.profile = lite ? fsr411::Profile::Int8Lite : fsr411::Profile::ExactFast;
     options.ultraPerformance = ultra;
     options.pixelFix = lite;  // wider filter when Lite rejects history
@@ -83,7 +88,20 @@ bool Fsr4Scale(plume::RenderCommandList* list, const TemporalInputs& in, bool li
       if (!session || session->device != f.color.device)
         session = std::make_unique<Session>(f.color.device);
       auto cb = (__bridge id<MTLCommandBuffer>)list->beginExternalEncoding();
-      if (session->runtime.encode(cb, session->view, f, options, error)) {
+      if (!cb) return false;
+      bool encoded = false;
+#ifdef GTAV_METAL4_FX
+      if (@available(macOS 26.0, *)) {
+        if (Metal4::Get(f.color.device).compiler) {
+          encoded = Metal4::Submit(cb, {f.color, f.depth, f.motion, f.output}, [&](id<MTL4CommandBuffer> work) {
+            return session->runtime.encode(work, session->view, f, options, error);
+          });
+          if (encoded && session->lastMode < 0) REXLOG_INFO("[fsr4] Metal 4 argument tables and residency");
+        }
+      }
+#endif
+      if (!encoded) encoded = session->runtime.encode(cb, session->view, f, options, error);
+      if (encoded) {
         auto& view = session->view;
         const int mode = (lite ? 1 : 0) + (ultra ? 2 : 0);
         if (mode != session->lastMode || view.encodes % 600 == 0)

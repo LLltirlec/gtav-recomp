@@ -1362,3 +1362,97 @@ kernel void CS(constant type_cbFSR2& cbFSR2 [[buffer(1)]], texture2d<float> r_in
 }
 
 )FSR";
+static constexpr char rcas[] = R"FSR(
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct type_cbFSR2
+{
+    int2 iRenderSize;
+    int2 iMaxRenderSize;
+    int2 iDisplaySize;
+    int2 iInputColorResourceDimensions;
+    int2 iLumaMipDimensions;
+    int iLumaMipLevelToUse;
+    int iFrameIndex;
+    float4 fDeviceToViewDepth;
+    float2 fJitter;
+    float2 fMotionVectorScale;
+    float2 fDownscaleFactor;
+    float2 fMotionVectorJitterCancellation;
+    float fPreExposure;
+    float fPreviousFramePreExposure;
+    float fTanHalfFOV;
+    float fJitterSequenceLength;
+    float fDeltaTime;
+    float fDynamicResChangeFactor;
+    float fViewSpaceToMetersFactor;
+    float fPadding;
+};
+
+struct type_cbRCAS
+{
+    uint4 rcasConfig;
+};
+
+kernel void CS(constant type_cbFSR2& cbFSR2 [[buffer(1)]], constant type_cbRCAS& cbRCAS [[buffer(2)]], texture2d<float> r_input_exposure [[texture(0)]], texture2d<float> r_rcas_input [[texture(1)]], texture2d<float, access::write> rw_upscaled_output [[texture(12)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    int2 _65 = int2(gl_GlobalInvocationID.xy);
+    int2 _69 = cbFSR2.iDisplaySize - int2(1);
+    float4 _76 = r_input_exposure.read(uint2(uint2(0u)), 0u);
+    float _77 = _76.x;
+    float3 _82 = float3(cbFSR2.fPreExposure);
+    float3 _85 = fast::clamp((r_rcas_input.read(uint2(uint2(clamp(_65 + int2(0, -1), int2(0), _69))), 0u).xyz / _82) * ((_77 == 0.0) ? 1.0 : _77), float3(0.0), float3(65504.0));
+    float4 _91 = r_input_exposure.read(uint2(uint2(0u)), 0u);
+    float _92 = _91.x;
+    float3 _97 = fast::clamp((r_rcas_input.read(uint2(uint2(clamp(_65 + int2(-1, 0), int2(0), _69))), 0u).xyz / _82) * ((_92 == 0.0) ? 1.0 : _92), float3(0.0), float3(65504.0));
+    float4 _102 = r_input_exposure.read(uint2(uint2(0u)), 0u);
+    float _103 = _102.x;
+    float3 _108 = fast::clamp((r_rcas_input.read(uint2(uint2(clamp(_65, int2(0), _69))), 0u).xyz / _82) * ((_103 == 0.0) ? 1.0 : _103), float3(0.0), float3(65504.0));
+    float4 _114 = r_input_exposure.read(uint2(uint2(0u)), 0u);
+    float _115 = _114.x;
+    float3 _120 = fast::clamp((r_rcas_input.read(uint2(uint2(clamp(_65 + int2(1, 0), int2(0), _69))), 0u).xyz / _82) * ((_115 == 0.0) ? 1.0 : _115), float3(0.0), float3(65504.0));
+    float4 _126 = r_input_exposure.read(uint2(uint2(0u)), 0u);
+    float _127 = _126.x;
+    float3 _132 = fast::clamp((r_rcas_input.read(uint2(uint2(clamp(_65 + int2(0, 1), int2(0), _69))), 0u).xyz / _82) * ((_127 == 0.0) ? 1.0 : _127), float3(0.0), float3(65504.0));
+    float _133 = _85.x;
+    float _134 = _85.y;
+    float _135 = _85.z;
+    float _136 = _97.x;
+    float _137 = _97.y;
+    float _138 = _97.z;
+    float _139 = _108.x;
+    float _140 = _108.y;
+    float _141 = _108.z;
+    float _142 = _120.x;
+    float _143 = _120.y;
+    float _144 = _120.z;
+    float _145 = _132.x;
+    float _146 = _132.y;
+    float _147 = _132.z;
+    float _151 = (_135 * 0.5) + ((_133 * 0.5) + _134);
+    float _155 = (_138 * 0.5) + ((_136 * 0.5) + _137);
+    float _159 = (_141 * 0.5) + ((_139 * 0.5) + _140);
+    float _163 = (_144 * 0.5) + ((_142 * 0.5) + _143);
+    float _167 = (_147 * 0.5) + ((_145 * 0.5) + _146);
+    float _182 = precise::max(precise::max(_151, precise::max(_155, _159)), precise::max(_163, _167)) - precise::min(precise::min(_151, precise::min(_155, _159)), precise::min(_163, _167));
+    float _185 = as_type<float>(2129764351u - as_type<uint>(_182));
+    float _196 = precise::min(precise::min(_133, precise::min(_136, _142)), _145);
+    float _199 = precise::min(precise::min(_134, precise::min(_137, _143)), _146);
+    float _202 = precise::min(precise::min(_135, precise::min(_138, _144)), _147);
+    float _205 = precise::max(precise::max(_133, precise::max(_136, _142)), _145);
+    float _208 = precise::max(precise::max(_134, precise::max(_137, _143)), _146);
+    float _211 = precise::max(precise::max(_135, precise::max(_138, _144)), _147);
+    float _216 = fast::clamp(_159 / precise::min(precise::min(_151, precise::min(_155, _163)), _167), 0.0, 1.0);
+    float _254 = (precise::max(-0.1875, precise::min(precise::max(precise::max(-((_196 * (0.25 / _205)) * _216), (1.0 - _205) * (1.0 / ((4.0 * _196) + (-4.0)))), precise::max(precise::max(-((_199 * (0.25 / _208)) * _216), (1.0 - _208) * (1.0 / ((4.0 * _199) + (-4.0)))), precise::max(-((_202 * (0.25 / _211)) * _216), (1.0 - _211) * (1.0 / ((4.0 * _202) + (-4.0)))))), 0.0)) * as_type<float>(cbRCAS.rcasConfig.x)) * (((-0.5) * fast::clamp(abs((0.25 * (((_151 + _155) + _163) + _167)) - _159) * (_185 * (((-_185) * _182) + 2.0)), 0.0, 1.0)) + 1.0);
+    float _256 = (4.0 * _254) + 1.0;
+    float _259 = as_type<float>(2129764351u - as_type<uint>(_256));
+    float _263 = _259 * (((-_259) * _256) + 2.0);
+    float4 _283 = r_input_exposure.read(uint2(uint2(0u)), 0u);
+    float _284 = _283.x;
+    rw_upscaled_output.write(float4((float3(((_254 * (((_133 + _136) + _145) + _142)) + _139) * _263, ((_254 * (((_134 + _137) + _146) + _143)) + _140) * _263, ((_254 * (((_135 + _138) + _147) + _144)) + _141) * _263) / float3((_284 == 0.0) ? 1.0 : _284)) * cbFSR2.fPreExposure, 1.0), uint2(uint2(_65)));
+}
+
+)FSR";

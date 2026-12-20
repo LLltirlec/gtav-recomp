@@ -1,7 +1,7 @@
 // gtav - MetalFX on the native renderer's Metal backend (--gtav_native_api=metal; metalfx.mm).
 //
-// Encoded into the plume command list's own MTLCommandBuffer (RenderCommandList::
-// beginExternalEncoding) with the SDK's current MetalFX scalers.
+// Metal 4 effects use a GPU event bridge to Plume's command buffer. Older
+// devices run MetalFX directly in the original command buffer.
 #pragma once
 
 #include <cstdint>
@@ -23,6 +23,7 @@ struct TemporalInputs {
   bool reset = false;           // a camera cut: no history
   bool depth_reversed = false;  // 1 is near
   bool auto_exposure = true;
+  float sharpness = 0;
 };
 
 // Frame generation (AMD FSR or Apple MetalFX): the frame between the previous
@@ -42,6 +43,8 @@ struct InterpolateInputs {
   float near_plane = 0.1f, far_plane = 10000.0f, fov_degrees = 60.0f, aspect = 16.0f / 9.0f;
   bool reset = false;
   bool depth_reversed = false;
+  float world_to_view[16] = {}, view_to_clip[16] = {};
+  bool has_matrices = false;
   bool share_scaler = true;  // the frame's MetalFX temporal scaler made the color: chained with it
 };
 #ifdef __APPLE__

@@ -38,6 +38,8 @@ def prepare_fi(gpu, shaders):
     # No lens distortion map in the guest. The renderer already skips cuts.
     src = src.replace('return r_input_distortion_field.SampleLevel(s_LinearClamp, fUv, 0);', 'return float2(0,0);')
     src = src.replace('return (r_optical_flow_scd[FfxInt32x2(SCD_OUTPUT_HISTORY_BITS_SLOT, 0)] & 0xfu) != 0;', 'return false;')
+    src = src.replace('FfxInt32x2 iOpticalFlowSize = (1.0f / opticalFlowScale) / FfxFloat32x2(opticalFlowBlockSize.xx);',
+                      'int2 iOpticalFlowSize = (int2(round(1.0f / opticalFlowScale)) + opticalFlowBlockSize - 1) / opticalFlowBlockSize;')
     header.write_text(src)
     # Keep weights in the fourth channel of the intermediate RGBA16F surface.
     for shader in shaders.glob('ffx_frameinterpolation*pass.hlsl'):
@@ -46,6 +48,12 @@ def prepare_fi(gpu, shaders):
         shader.write_text(src)
     fill = gpu / (prefix + '_inpainting.h')
     replace(fill, 'RWLoadFrameinterpolationOutput(iPxPos)', 'LoadFrameInterpolationOutput(iPxPos)')
+    # Resolve quantization alone can differ by a few SDR code values. A
+    # relative-only comparison promoted entire dark surfaces to static HUD.
+    replace(fill, 'const FfxFloat32 fStaticFactor = CalculateStaticContentFactor(',
+            """float3 delta = abs(fCurrentInterpolationSource - fPresentColor);
+            float hud = smoothstep(3.0/255.0, 12.0/255.0, max(delta.r, max(delta.g, delta.b)));
+            const FfxFloat32 fStaticFactor = hud * CalculateStaticContentFactor(""")
     replace(fill, 'if (bWriteColor)', 'if (true)')
     replace(fill, 'return fColor.rgb / fColor.w;', 'return fColor.rgb / max(fColor.w, 1e-6f);')
     shader = shaders / (prefix + '_inpainting_pass.hlsl')

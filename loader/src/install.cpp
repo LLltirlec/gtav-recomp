@@ -2079,10 +2079,13 @@ bool SyncRuntime(const fs::path& root, const fs::path& home, std::wstring* error
     auto name = e.path().filename().string();
     if (name == "gtav_fast" || e.path().extension() == ".dylib") files.push_back(e.path().filename());
   }
-  for (const char* dir : {"vulkan", "tools/shaders"}) {
+  // FSR4Mac data ships in the signed app. The normal runtime sync also
+  // repairs removed model files on Play, without downloading anything.
+  for (const char* dir : {"vulkan", "tools/shaders", "fsr4"}) {
+    if (!fs::is_directory(root / dir, ec)) continue;
     for (auto it = fs::recursive_directory_iterator(root / dir, ec);
          !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
-      if (it->is_regular_file()) files.push_back(fs::relative(it->path(), root));
+      if (it->is_regular_file()) files.push_back(it->path().lexically_relative(root));
     }
   }
   if (fs::is_regular_file(root / "mods/Script.xsc", ec))

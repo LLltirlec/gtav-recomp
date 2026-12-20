@@ -12,18 +12,26 @@ namespace gtav::native::metalfx {
 namespace {
 #include "shaders/fsr2/framegen.inc"
 
-// Pack the two luma planes into RG. Optical flow runs at half display size,
+// Pack the two luma planes into RG. Optical flow runs at a reduced resolution,
 // independent of the scene upscaler. The game presents SDR before Auto HDR.
 constexpr char prepareLuma[] = R"FSR(
 #include <metal_stdlib>
 using namespace metal;
 kernel void CS(texture2d<float> current [[texture(0)]], texture2d<float> previous [[texture(1)]],
                texture2d<float, access::write> dst [[texture(2)]], uint2 p [[thread_position_in_grid]]) {
-    constexpr sampler linear(coord::pixel, filter::linear, address::clamp_to_edge);
-    float2 pos = float2(2 * p + 1);
+    constexpr sampler linear(coord::normalized, filter::linear, address::clamp_to_edge);
+    float2 size(dst.get_width(), dst.get_height());
+    float2 pos = (float2(p) + 0.5f) / size;
     float3 weights = float3(0.2126f, 0.7152f, 0.0722f);
-    dst.write(float4(dot(current.sample(linear, pos).rgb, weights),
-                     dot(previous.sample(linear, pos).rgb, weights), 0, 0), p);
+    float2 luma = 0;
+    int count = current.get_width() >= 4 * dst.get_width() ? 4 : 1;
+    for (int i = 0; i < count; ++i) {
+        float2 offset = count == 1 ? float2(0) : (float2(i & 1, i >> 1) - 0.5f) * 0.5f;
+        float2 uv = pos + offset / size;
+        luma += float2(dot(current.sample(linear, uv).rgb, weights),
+                       dot(previous.sample(linear, uv).rgb, weights));
+    }
+    dst.write(float4(luma / float(count), 0, 0), p);
 }
 )FSR";
 
@@ -82,13 +90,18 @@ struct Pyramid {
 };
 
 struct Resources {
-  int w, h, ow, oh;
+  int w, h, ow, oh, flowW, flowH;
   Texture vectors, depth, mask, interpolated;
   Buffer previousZ, halfwayZ, gameX, gameY, flowX, flowY;
   Pyramid games, colors, luma;
   Texture prediction[kFlowLevels], search[kFlowLevels], filtered[kFlowLevels];
 
   bool init(id<MTLDevice> gpu) {
+    // Optical flow only supplements the game vectors. At 900p and above,
+    // reserve more GPU time for the base frame and full-resolution synthesis.
+    int divisor = ow * oh >= 1600 * 900 ? 4 : 2;
+    flowW = ow / divisor;
+    flowH = oh / divisor;
     auto field = [&](int x, int y) {
       return [gpu newBufferWithLength:size_t(x)*y*4 options:MTLResourceStorageModePrivate];
     };
@@ -101,7 +114,7 @@ struct Resources {
     if (!vectors || !depth || !mask || !interpolated || !previousZ || !halfwayZ || !gameX || !gameY) return false;
     if (!games.init(gpu, MTLPixelFormatRGBA16Float, w/2, h/2, 11) ||
         !colors.init(gpu, MTLPixelFormatRGBA16Float, ow/2, oh/2, 10) ||
-        !luma.init(gpu, MTLPixelFormatRG8Unorm, ow/2, oh/2, kFlowLevels)) return false;
+        !luma.init(gpu, MTLPixelFormatRG8Unorm, flowW, flowH, kFlowLevels)) return false;
     for (int i = 0; i < kFlowLevels; ++i) {
       int x = (luma.mip[i].width + 7) / 8, y = (luma.mip[i].height + 7) / 8;
       if (!i) { flowX = field(x,y); flowY = field(x,y); }
@@ -172,19 +185,21 @@ bool FsrInterpolate(plume::RenderCommandList* list, const InterpolateInputs& in)
       if (!r->init(color.device)) return false;
       s.resources = r;
       REXLOG_INFO("[fsr-fg] AMD Frame Interpolation 3.1.6 {}x{}, Optical Flow V5 {}x{}, {} levels",
-                  ow, oh, ow/2, oh/2, kFlowLevels);
+                  ow, oh, r->flowW, r->flowH, kFlowLevels);
     }
     id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)list->beginExternalEncoding();
     if (!cb) return false;
     [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-      (void)r;  // Plume command buffers do not retain resources.
+      // Plume uses unretained references. Hold both the private surfaces and
+      // the external inputs if the next frame changes resolution or provider.
+      (void)r; (void)color; (void)prev; (void)ui; (void)depth; (void)motion; (void)out;
       if (completed.error) REXLOG_WARN("[fsr-fg] {}", completed.error.localizedDescription.UTF8String);
     }];
 
     float ty = std::tan(in.fov_degrees * 0.00872664626f), tx = ty * w / h;
     float q = in.near_plane / (in.far_plane - in.near_plane);
     Constants c{{w,h},{ow,oh},{1.f/ow,1.f/oh},in.near_plane,in.far_plane,{ow,oh},0,0,
-                {-q,q*in.far_plane,tx,ty},in.delta_time*1000.f,1,{1,1},{2.f/ow,2.f/oh},8,0,
+                {-q,q*in.far_plane,tx,ty},in.delta_time*1000.f,1,{1,1},{1.f/r->flowW,1.f/r->flowH},8,0,
                 {w,h},1,1,{},{ow,oh},{},0,{0,1},tx,0,{in.jitter_x,in.jitter_y},{1.f/w,1.f/h},{},{}};
     auto begin = [&](Pass pass) {
       auto enc = [cb computeCommandEncoder];
@@ -205,7 +220,7 @@ bool FsrInterpolate(plume::RenderCommandList* list, const InterpolateInputs& in)
     auto enc = begin(Luma);
     [enc setTexture:color atIndex:0]; [enc setTexture:prev atIndex:1];
     [enc setTexture:r->luma.mip[0] atIndex:2];
-    dispatch(enc,ow/2,oh/2);
+    dispatch(enc,r->flowW,r->flowH);
     blit = [cb blitCommandEncoder];
     [blit generateMipmapsForTexture:r->luma.texture];
     [blit endEncoding];
@@ -213,7 +228,7 @@ bool FsrInterpolate(plume::RenderCommandList* list, const InterpolateInputs& in)
     // The guest signals camera cuts. Both frames are available immediately,
     // so the optical-flow history warmup of the streaming API is unnecessary.
     for (int i = kFlowLevels-1; i >= 0; --i) {
-      FlowConstants of{{ow/2,oh/2},i,kFlowLevels,6,0,{0,1}};
+      FlowConstants of{{r->flowW,r->flowH},i,kFlowLevels,6,0,{0,1}};
       int x = r->filtered[i].width, y = r->filtered[i].height;
       enc = begin(Search);
       [enc setBytes:&of length:sizeof(of) atIndex:20];
@@ -269,7 +284,7 @@ bool FsrInterpolate(plume::RenderCommandList* list, const InterpolateInputs& in)
     [enc setTexture:r->filtered[0] atIndex:0];
     [enc setTexture:prev atIndex:3]; [enc setTexture:color atIndex:4];
     [enc setBuffer:r->flowX offset:0 atIndex:12]; [enc setBuffer:r->flowY offset:0 atIndex:13];
-    dispatch(enc,ow/16,oh/16);
+    dispatch(enc,r->filtered[0].width,r->filtered[0].height);
 
     enc = begin(Disocclusion);
     [enc setBuffer:r->gameX offset:0 atIndex:0]; [enc setBuffer:r->gameY offset:0 atIndex:1];

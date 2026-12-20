@@ -3,7 +3,7 @@ https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos
 Revision 9fc0f16bdc2c611ca0256b3a3b8a9bf34396a772
 
 This integration uses the runtime headers from src/fsr41x and src/common.
-The optional model assets are supplied separately by FSR4Mac.
+The model data and Metal sources come from FSR4Mac v5.0 (NativeRuntime).
 The following upstream notice covers the 4.1.1 model sources.
 
 MIT License

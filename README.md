@@ -138,27 +138,34 @@ with **Build for iPhone** / **Build for Android**. F1 in game opens the settings
 
 ### Apple Silicon display scaling
 
-In **F1 → Display scaling**, choose **AMD FSR 1.0** for the finished picture on Vulkan
+Open **F1 → Graphics** to see the active 3D input, game frame and display sizes.
+**Game resolution** sets the scene reconstruction target and requires a restart.
+**3D upscaler / AA** reconstructs the scene before post-processing and HUD drawing.
+**Window filter** scales the finished game frame, including the HUD, to fit the window.
+The filter is hidden when the window already matches or downsamples the game frame.
+For a sharpness comparison, use Native AA at the same game resolution and window size.
+
+Under **Window filter**, choose **AMD FSR 1.0** for the finished picture on Vulkan
 or Metal. EASU scales the SDR frame to the visible window before the native menu.
-RCAS sharpens the result. Set **FSR sharpness** to 0 to disable sharpening.
+RCAS sharpens the result. Set **Window sharpness** to 0 to disable sharpening.
 When the source exceeds the visible resolution on either axis the renderer uses its
 normal blit. The filter alone does not lower the game's rendering resolution.
 
 ### AMD FSR 2 and FSR 3 on Metal
 
-Select **Renderer → Metal**, restart and choose **F1 → Scene upscaling**.
+Select **Renderer → Metal**, restart and choose **F1 → Graphics → 3D upscaler / AA**.
 The following values of `gtav_native_metalfx_aa` select the upscaler and quality.
 
-| Mode | Quality | Balanced | Performance | Ultra Performance |
-| --- | --- | --- | --- | --- |
-| AMD FSR 2.3.4 | 16 | 17 | 18 | 19 |
-| AMD FSR 3.1.6 | 28 | 29 | 30 | 31 |
+| Mode | Quality | Balanced | Performance | Ultra Performance | Native AA |
+| --- | --- | --- | --- | --- | --- |
+| AMD FSR 2.3.4 | 16 | 17 | 18 | 19 | 32 |
+| AMD FSR 3.1.6 | 28 | 29 | 30 | 31 | 33 |
 
 Both modes reconstruct the scene before post-processing and HUD drawing.
 The renderer rounds internal scales to sixteenths to keep the guest's tile
-boundaries aligned. Display scaling is a separate step. The FSR 1 sharpness
-slider only affects that step. Optional frame generation uses Apple MetalFX
-with either upscaler. AMD frame interpolation is not included.
+boundaries aligned. **Scene sharpness** controls RCAS on FSR 2, 3 and 4
+before post-processing and HUD drawing. Set `gtav_native_fsr_scene_sharpness`
+to 0 to disable this filter. Native AA reconstructs at 100% input resolution.
 
 This experimental Metal port uses the [FidelityFX SDK v2.4.0 shaders](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0/Kits/FidelityFX/upscalers/fsr3)
 with reversed depth, low-resolution motion and fixed exposure. Both use a
@@ -178,16 +185,16 @@ To regenerate both sets, link `tools/metal/fsr2_msl.cpp` against SPIRV-Cross
 
 ### FSR 4 on Apple Silicon
 
-On macOS 26+ with the Metal renderer, **F1 → Scene upscaling** offers
+On macOS 26+ with the Metal renderer, **F1 → Graphics → 3D upscaler / AA** offers
 **FSR 4.1.2 Lite** and **FSR 4.1.1 Full** through the third-party
 [FSR4Mac runtime](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos).
 Start with Lite Quality on M1. Full uses a larger network. First use may
-pause for Metal compilation. Both modes support MetalFX frame generation.
+pause for Metal compilation. Both modes support AMD FSR and MetalFX frame generation.
 
-| Mode | Quality | Balanced | Performance | Ultra Performance |
-| --- | --- | --- | --- | --- |
-| Lite | 20 | 21 | 22 | 23 |
-| Full | 24 | 25 | 26 | 27 |
+| Mode | Quality | Balanced | Performance | Ultra Performance | Native AA |
+| --- | --- | --- | --- | --- | --- |
+| Lite | 20 | 21 | 22 | 23 | 34 |
+| Full | 24 | 25 | 26 | 27 | 35 |
 
 These are values of `gtav_native_metalfx_aa`. The renderer passes HDR color,
 reversed depth, motion and jitter directly to the network. Lite uses the
@@ -196,30 +203,67 @@ the selected backend and neural run counts. Missing resources or a failed
 encode fall back to FSR 2. Ultra Performance falls back to Quality after
 a GPU reset was observed with the 3× FSR 2 fallback. The menu shows the reason.
 
-**Models.** The source and release packages exclude the models. The renderer
-checks `fsr4/` beside `gtav_fast`, then the assets in `/Applications/FSR4Mac.app`.
-Use the [v5.0 release](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/tag/crossover-v5.0).
-Alternatively, extract the model data and shaders without installing the app
-and restart the game. The script verifies the archive SHA-256 before extraction.
+**Models.** The macOS release includes the [FSR4Mac v5.0](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/tag/crossover-v5.0)
+models and Metal sources. Install and Play sync them into `fsr4/` in the selected
+game folder. Opening GTAV.app restores missing files offline. No separate
+manager or model download is needed on the player's Mac.
 
-```sh
-python3 tools/metal/fsr4_assets.py /path/to/FSR4-Mac-v5.0.zip /directory/containing/gtav_fast
-```
+The packager fetches and verifies the upstream archive by SHA-256. For an offline
+build, point `GTAV_FSR4_ARCHIVE` at the original zip. Developers running a loose
+executable can provision it with
+`python3 tools/metal/fsr4_assets.py build/fsr/FSR4-Mac-v5.0.zip /path/to/executable-directory`.
 
-**Source builds.** Use macOS SDK 26 or newer. Before configuring CMake,
+**Source builds.** Use macOS SDK 27+ for releases, targeting macOS 15.0.
+Before configuring CMake,
 checkout FSR4Mac revision `9fc0f16bdc2c611ca0256b3a3b8a9bf34396a772` under
 `thirdparty/fsr4mac` or pass its location via `-DGTAV_FSR4_DIR=/path/to/fsr4mac`.
 The macOS CI job checks out this revision. Builds without these headers or
 a suitable SDK retain the FSR 2 fallback.
 
-### MetalFX and Metal dependencies
+### Frame generation and MetalFX
 
-For MetalFX, select **Renderer → Metal** and restart. Choose **Scene upscaling →
-MetalFX Temporal** or **MetalFX Spatial** and a quality level. Temporal and FSR 2, 3 and 4 support
-**Frame generation** on compatible devices running macOS 26 or newer (build with SDK 26+).
-Enabling interpolation from a spatial mode switches to MetalFX Temporal. Interpolation
-can add latency and skips frames during camera cuts. Display scaling remains independent.
+On supported macOS 26+ GPUs, Spatial, Temporal, Frame Interpolation and FSR 4
+use a Metal 4 queue synchronized with Plume via GPU events. Plume's game draws
+remain on the original Metal command queue. Named native shader entry points target
+MSL 4.1 on macOS 27, 4.0 on macOS 26 and 3.2 on macOS 15, with a 3.0 fallback.
+SPIRV-Cross main0 shaders retain the MSL 3.0 target to reuse existing driver caches.
+On macOS 15, Spatial and Temporal use the original MetalFX API. Apple frame
+interpolation and FSR 4 require macOS 26 or later.
+Set `GTAV_LEGACY_METALFX=1` before launching to test the classic command buffer path.
+
+In **F1 → Graphics → Frame generation**, select **Off**, **AMD FSR Frame Generation**
+or **Apple MetalFX**. Both generators use two consecutive game frames without the HUD,
+depth and motion. They add one intermediate frame before presenting the new game frame.
+Camera cuts and missing input frames invalidate the pair. Interpolation can add latency.
+**Game FPS limit** controls the base rate. The FPS counter includes generated frames.
+
+* AMD (`gtav_native_fsr_framegen`) uses the SDK's Frame Interpolation 3.1.6 and Optical Flow V5.
+  On Metal the motion search uses half-size luminance planes below 1600×900 and
+  quarter-size planes from 1600×900. Game vectors retain the scene resolution.
+  The game signals camera cuts. Inpainting uses per-level reductions. The HUD
+  comparison ignores small SDR rounding differences to prevent false static regions.
+  Regenerate the shaders with `tools/metal/fsr_framegen.py` using the same arguments
+  as `fsr2.py`. AMD takes priority if both flags are set in a configuration file.
+* Apple (`gtav_native_metalfx_framegen`) requires MetalFX frame interpolation support
+  on macOS/iOS 26+ with SDK 26+. With MetalFX Temporal it can share the scaler.
+  On supporting systems the renderer supplies the camera view and projection matrices.
+  Temporal scaling uses automatic exposure and, where available, a per-pixel reactive mask.
+  Spatial scaling processes HDR scene color or the final perceptual SDR image.
+
+Selecting a generator with a spatial upscaler selects the corresponding temporal mode.
 Vulkan stays the default and frame generation starts off.
+
+For even motion on a 60 Hz screen, aim for a sustained 30 game FPS with interpolation.
+On Metal, `--gtav_native_frame_log=true` records display timestamps in
+`logs/presented.csv` and game frame timings in `logs/frames.csv`. A zero display
+timestamp means the drawable was not shown. During timing tests, write `images`
+to `logs/capture_request` to save the game and window images in the background.
+An empty request still triggers the full diagnostic capture, which can stall rendering.
+For motion analysis, set `GTAV_RECORD_INTERPOLATION=both` and write a frame count
+to `logs/record_request`. Each `interpolated_N.ppm` belongs between `frame_N-1.ppm`
+and `frame_N.ppm`. Recording both images adds readback and file I/O overhead.
+
+### Metal dependencies
 
 For source builds, use Plume `7b112a685a30fab8534a4d249995514cd9143dab` with its
 submodules and apply `plume-gtav.patch` to a clean checkout. Set `GTAV_PLUME_DIR`

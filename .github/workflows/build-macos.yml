@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 90
     env:
       JOBS: "3"
@@ -20,18 +20,27 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Select a MetalFX frame interpolation SDK
+      - name: Select macOS SDK 27 or newer
         shell: bash
         run: |
+          best=0
           for developer in "$(xcode-select -p)" /Applications/Xcode*.app/Contents/Developer; do
             sdk=$(DEVELOPER_DIR="$developer" xcrun --sdk macosx --show-sdk-version 2>/dev/null) || continue
-            if [[ ${sdk%%.*} -ge 26 ]]; then
-              echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"
-              echo "Using macOS SDK $sdk"
-              exit 0
+            IFS=. read -r major minor patch <<< "$sdk"
+            rank=$((major * 10000 + ${minor:-0} * 100 + ${patch:-0}))
+            if (( major >= 27 && rank > best )); then
+              best=$rank
+              selected=$developer
+              version=$sdk
             fi
           done
-          echo "::warning::Using the default SDK without MetalFX frame generation"
+          if (( best )); then
+            echo "DEVELOPER_DIR=$selected" >> "$GITHUB_ENV"
+            echo "Using macOS SDK $version"
+          else
+            echo "::error::macOS SDK 27 or newer required for release builds"
+            exit 1
+          fi
 
       - name: Check out and patch dependencies
         shell: bash
