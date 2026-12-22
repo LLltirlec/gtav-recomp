@@ -117,13 +117,35 @@ struct HostLayout {
   bool stream_used[kMaxStreams] = {};
 };
 
-inline void Build(const DrawCommand& d, HostLayout* out) {
+// Metal vertex fetch converts these compact attributes directly to float.
+// The CPU still swaps the guest words. UInt32 cannot feed a float input
+// directly, and rectangle expansion needs the original widened host layout.
+inline void UseMetalFetch(TypeInfo& info) {
+#ifdef __APPLE__
+  using F = plume::RenderFormat;
+  if (info.dec) {
+    info.host = info.dec_signed ? F::R10G10B10A2_SNORM : F::R10G10B10A2_UNORM;
+    info.dec = false;
+  } else if (info.int_bits == 8) {
+    info.host = F::R8G8B8A8_UINT;
+  } else if (info.int_bits == 16 && info.int_signed) {
+    info.host = info.int_count == 2 ? F::R16G16_SINT : F::R16G16B16A16_SINT;
+  } else {
+    return;
+  }
+  info.int_bits = 0;
+  info.host_size = info.guest_size;
+#endif
+}
+
+inline void Build(const DrawCommand& d, HostLayout* out, bool metal_fetch) {
   *out = HostLayout{};
   for (uint32_t i = 0; i < d.element_count; i++) {
     const VertexElement& e = d.elements[i];
     TypeInfo info;
     uint32_t location = Location(e.usage, e.usage_index);
     if (e.stream >= kMaxStreams || !Lookup(e.type, &info) || location == ~0u) continue;
+    if (metal_fetch) UseMetalFetch(info);
     uint32_t n = out->element_count++;
     out->info[n] = info;
     out->guest_index[n] = i;

@@ -144,6 +144,8 @@ REXCVAR_DEFINE_BOOL(gtav_native_exact_cache, false, "GTAV",
 #else
 #define GTAV_CONVERT_THREADS_DEFAULT 0
 #endif
+REXCVAR_DEFINE_BOOL(gtav_native_metal_vertex_fetch, false, "GTAV",
+                    "Metal: unpack vertex normals, tangents and small integer attributes on the GPU");
 REXCVAR_DEFINE_BOOL(gtav_native_slot_memo, true, "GTAV",
                     "Native renderer: reuse texture-slot descriptors within a frame (slot and fetch-block memos)");
 REXCVAR_DEFINE_BOOL(gtav_native_const_reuse, true, "GTAV",
@@ -2135,16 +2137,15 @@ class HashPool {
     cv_.notify_all();
     for (auto& w : workers_) w.join();
   }
-  // Starts hashing `items` in the background; the vector must stay untouched until Finish().
+  // PreHash finishes the previous batch before swapping the vectors. Keep this one
+  // intact until the next Finish().
   void Start(std::vector<PreHashItem>& items) {
-    Finish();
     if (items.empty()) return;
     auto batch = std::make_shared<Batch>();
     batch->items = &items;
     batch->data = items.data();
     batch->size = items.size();
     batch->ready = std::make_unique<std::atomic<uint8_t>[]>(items.size());
-    for (size_t i = 0; i < items.size(); i++) batch->ready[i].store(0, std::memory_order_relaxed);
     {
       std::lock_guard lock(mutex_);
       batch_ = batch;
@@ -2153,7 +2154,15 @@ class HashPool {
     current_ = batch.get();
     cv_.notify_all();
   }
-  bool Ready(size_t i) const { return current_ && i < current_->size && current_->ready[i].load(std::memory_order_acquire) != 0; }
+  // An inline hash makes a queued job redundant. A worker already reading the
+  // bytes can still publish its result, but we never wait for it.
+  bool ReadyOrSkip(size_t i) const {
+    if (!current_ || i >= current_->size) return false;
+    auto& state = current_->ready[i];
+    if (state.load(std::memory_order_acquire) == kReady) return true;
+    uint8_t expected = kPending;
+    return !state.compare_exchange_strong(expected, kSkipped, std::memory_order_acq_rel) && expected == kReady;
+  }
   // Ends the batch without waiting: what is left of it is the frame that was just recorded, which
   // hashed anything it needed and was not ready itself. No worker takes another chunk; an item a
   // worker is still hashing finishes into the batch's own copy of the vector (a burst of new
@@ -2162,7 +2171,7 @@ class HashPool {
     std::lock_guard lock(mutex_);
     current_ = nullptr;
     if (!batch_) return;
-    batch_->next.store(batch_->size, std::memory_order_relaxed);
+    batch_->cancelled.store(true, std::memory_order_relaxed);
     if (batch_->active.load(std::memory_order_acquire) > 0) {
       std::lock_guard own(batch_->mutex);
       batch_->owned = std::move(*batch_->items);  // (the same buffer: the workers' pointers stay good)
@@ -2171,6 +2180,7 @@ class HashPool {
   }
 
  private:
+  enum : uint8_t { kPending = 0, kReady, kSkipped };
   struct Batch {
     std::vector<PreHashItem>* items = nullptr;
     std::vector<PreHashItem> owned;
@@ -2179,6 +2189,7 @@ class HashPool {
     size_t size = 0;
     std::unique_ptr<std::atomic<uint8_t>[]> ready;
     std::atomic<size_t> next{0};
+    std::atomic<bool> cancelled{false};
     std::atomic<int> active{0};
   };
   void Work() {
@@ -2199,14 +2210,16 @@ class HashPool {
       if (begin >= batch->size) return;
       size_t end = std::min(begin + kChunk, batch->size);
       for (size_t i = begin; i < end; i++) {
-        if (batch->next.load(std::memory_order_relaxed) >= batch->size && i > begin) return;  // (ended)
+        // Claiming the final chunk does not cancel the workers' remaining items.
+        if (batch->cancelled.load(std::memory_order_relaxed)) return;
+        if (batch->ready[i].load(std::memory_order_relaxed) == kSkipped) continue;
         auto& it = batch->data[i];
         if (it.guest) {
           it.raw = XXH3_64bits_withSeed(it.guest, size_t(it.size), 0);
         } else {
           it.raw = HashGuestTexture(it.words);
         }
-        batch->ready[i].store(1, std::memory_order_release);
+        batch->ready[i].store(kReady, std::memory_order_release);
       }
     }
   }
@@ -2216,7 +2229,7 @@ class HashPool {
   bool stop_ = false;
   uint64_t generation_ = 0;
   std::shared_ptr<Batch> batch_;  // under mutex_
-  Batch* current_ = nullptr;      // the render thread's view of it (Ready)
+  Batch* current_ = nullptr;      // the render thread's view of it (ReadyOrSkip)
 };
 
 // 16 runs of 256 bytes spread over a buffer: catches rewrites of large guest buffers at ~4 KB per
@@ -2424,7 +2437,7 @@ struct Backend::Impl {
   size_t prehash_items_logged = 0;
   // The hashed-ahead result for item i, if a worker finished it.
   const PreHashItem* PreHashed(uint64_t i) {
-    if (i < prehash_now.size() && hash_pool->Ready(i)) {
+    if (i < prehash_now.size() && hash_pool->ReadyOrSkip(i)) {
       prehash_hits++;
       return &prehash_now[i];
     }
@@ -4336,9 +4349,9 @@ struct Backend::Impl {
   void MarkCubeSkips(const FramePacket& f) {
     skip_commands.clear();
     const int every = REXCVAR_GET(gtav_native_cube_every);
-    // With half-rate reflections on Metal, update three faces on each
-    // frame to spread the cost. A new face must still be initialized.
-    const bool stagger = g_metal && every == 2;
+    // Distribute the six faces evenly across frames on Metal. A new face
+    // must still be initialized before it can be skipped.
+    const bool stagger = g_metal && (every == 2 || every == 3 || every == 6);
     if (every <= 1 || (!stagger && frame % uint64_t(every) == 0)) return;
     for (size_t i = 0; i < f.commands.size(); i++) {
       if (f.commands[i].kind != CommandKind::kResolve) continue;
@@ -4348,7 +4361,7 @@ struct Backend::Impl {
       const uint32_t base = FetchBaseAddress(words) & 0x1FFFFFFF;
       const uint32_t dw = (words[2] & 0x1FFF) + 1, dh = ((words[2] >> 13) & 0x1FFF) + 1;
       if (source >= 4 || !base || ((words[5] >> 9) & 3) != 3 || dw != dh || rc.dest_level || rc.dest_face >= 6) continue;
-      if (stagger && (rc.dest_face & 1) == (frame & 1)) continue;
+      if (stagger && rc.dest_face % every == frame % every) continue;
       const uint8_t* r = f.At(rc.regs);
       const auto surface = regs::Surface(r);
       if (!surface.msaa) continue;
@@ -5601,6 +5614,7 @@ struct Backend::Impl {
   // The host layout of a vertex declaration and its hashes (InternLayout).
   struct LayoutMemo {
     uint32_t count = ~0u;
+    bool compact = false;
     VertexElement elements[kMaxVertexElements];
     vertex_layout::HostLayout vl;
     uint64_t layout_hash = 0;
@@ -6340,24 +6354,29 @@ struct Backend::Impl {
   // draws mostly share a declaration, and building + hashing it per draw was a good part of
   // "streams": the last one is compared first.
   std::unordered_map<uint64_t, std::unique_ptr<LayoutMemo>> interned_layouts;
-  const LayoutMemo* last_interned = nullptr;
+  const LayoutMemo* last_layout[2] = {};
+  bool metal_vertex_fetch = false;
   const LayoutMemo* InternLayout(const DrawCommand& d) {
+    const bool compact = metal_vertex_fetch && d.primitive != 8;
+    auto& last_interned = last_layout[compact];
     const size_t bytes = sizeof(VertexElement) * d.element_count;
     if (last_interned && last_interned->count == d.element_count &&
         std::memcmp(last_interned->elements, d.elements, bytes) == 0)
       return last_interned;
-    for (uint64_t h = Hash(d.elements, bytes, d.element_count);; h++) {  // (h++: a hash collision)
+    for (uint64_t h = Hash(d.elements, bytes, d.element_count * 2 + compact);; h++) {  // (h++: a hash collision)
       auto& slot = interned_layouts[h];
       if (!slot) {
         slot = std::make_unique<LayoutMemo>();
         LayoutMemo& m = *slot;
         m.count = d.element_count;
         std::memcpy(m.elements, d.elements, bytes);
-        vertex_layout::Build(d, &m.vl);
+        m.compact = compact;
+        vertex_layout::Build(d, &m.vl, compact);
         m.layout_hash = LayoutHash(m.vl);
         // The guest layout also determines how each converted stream is decoded.
         m.conversion_hash = Hash(d.elements, bytes, m.layout_hash);
-      } else if (slot->count != d.element_count || std::memcmp(slot->elements, d.elements, bytes) != 0) {
+      } else if (slot->compact != compact || slot->count != d.element_count ||
+                 std::memcmp(slot->elements, d.elements, bytes) != 0) {
         continue;
       }
       return last_interned = slot.get();
@@ -7347,7 +7366,7 @@ struct Backend::Impl {
     uint64_t content;
     const PreHashItem* pre = nullptr;
     if (prehash_on && b.pre_frame == frame && b.pre_guest == guest && b.pre_size == guest_size) {
-      if (b.pre_index < prehash_now.size() && hash_pool->Ready(b.pre_index)) {
+      if (b.pre_index < prehash_now.size() && hash_pool->ReadyOrSkip(b.pre_index)) {
         rc.prehash_hits++;
         pre = &prehash_now[b.pre_index];
       } else {
@@ -7358,7 +7377,12 @@ struct Backend::Impl {
     }
     const bool comparable = b.buffer && b.size == host_size;
     content = comparable ? (pre ? pre->raw : Hash(guest, guest_size)) : 0;
-    if (prehash_on && guest_size <= kSmallBuffer && !torn.copy) rc.prehash_next.push_back({key, guest, guest_size, {}});
+    if (prehash_on && guest_size <= kSmallBuffer && !torn.copy) {
+      // Interleave buffers with textures in first-use order on the main thread.
+      // Stream replay workers still collect privately until the frame is joined.
+      auto& pending = &rc == &main_ctx ? prehash_next : rc.prehash_next;
+      pending.push_back({key, guest, guest_size, {}});
+    }
     // A buffer unchanged for a while whose bytes changed after the draw was issued: the game is
     // rewriting that memory in place (streaming reloading into it) while this frame records. Its
     // torn bytes drew huge stretched triangles for one frame, in the shadow map too (12-03, the
@@ -9787,6 +9811,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
 void Backend::BeginFrame(uint32_t slot) {
   impl_->slot = slot;
   impl_->defer_clears = REXCVAR_GET(gtav_native_defer_clears);
+  impl_->metal_vertex_fetch = g_metal && REXCVAR_GET(gtav_native_metal_vertex_fetch);
   impl_->use_fetch_resolves = REXCVAR_GET(gtav_native_fetch_resolves);
   impl_->copy_resolves = REXCVAR_GET(gtav_native_copy_resolves) ||
                          (g_metal && rex::cvar::GetFlagSource("gtav_native_copy_resolves") == rex::cvar::Source::kDefault);

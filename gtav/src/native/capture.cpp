@@ -813,13 +813,17 @@ static std::deque<PendingCopy> g_pending_copies;
 // its time blocked on it). Moved into g_pending_copies (DrainIncomingCopies) under g_copy_mutex.
 static std::mutex g_incoming_mutex;
 static std::vector<PendingCopy> g_incoming_copies, g_incoming_spare;
-static void DrainIncomingCopies() {  // g_copy_mutex held
+static void DrainIncomingCopies(uint64_t floor) {  // g_copy_mutex held
   {
     std::lock_guard lock(g_incoming_mutex);
     if (g_incoming_copies.empty()) return;
     std::swap(g_incoming_copies, g_incoming_spare);
   }
-  for (const auto& p : g_incoming_spare) g_pending_copies.push_back(p);
+  // Recording may have finished while these draws were still in the producer
+  // queue. Their guest data has already been read, so don't copy them again.
+  for (const auto& p : g_incoming_spare) {
+    if (p.frame >= floor) g_pending_copies.push_back(p);
+  }
   g_incoming_spare.clear();
 }
 static std::map<std::pair<uint64_t, uint32_t>, FenceCopy> g_fence_copies;  // (frame, draw)
@@ -836,7 +840,7 @@ static struct {
 
 static void FenceReached(uint32_t value) {
   std::unique_lock lock(g_copy_mutex);
-  DrainIncomingCopies();
+  DrainIncomingCopies(g_copy_floor);
   bool frame_wait_timed_out = false;
   while (!g_pending_copies.empty() && int32_t(value - g_pending_copies.front().fence) >= 0) {
     const PendingCopy& p = g_pending_copies.front();
@@ -1040,7 +1044,7 @@ void FenceCopiesRecorded(uint64_t frame) {
     std::lock_guard lock(g_copy_mutex);
     g_recording = ~0ull;
     g_copy_floor = frame + 1;
-    DrainIncomingCopies();
+    DrainIncomingCopies(g_copy_floor);
     while (!g_pending_copies.empty() && g_pending_copies.front().frame <= frame) g_pending_copies.pop_front();
 #if defined(__APPLE__) && TARGET_OS_IPHONE
     static const char* kThermal[] = {"nominal", "fair", "serious", "critical"};
@@ -1276,7 +1280,10 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
   if (snapshot_draw) {
     if (!d.is_inline) SnapshotDrawData(d, g_packet.arena, declared_streams);
   } else if (REXCVAR_GET(gtav_native_fence_copy)) {
-    if (uint32_t done = be32(dev + kDevFenceDone)) g_fence_address = GuestPhysical(done);
+    if (uint32_t done = be32(dev + kDevFenceDone)) {
+      const uint32_t address = GuestPhysical(done);
+      if (address != g_fence_address.load(std::memory_order_relaxed)) g_fence_address = address;
+    }
     PendingCopy p{GuestFrame(), uint32_t(g_packet.draws.size()), be32(dev + kDevFence), d.indexed, d.index32,
                   d.is_inline, d.base_vertex, d.primitive, d.start, d.count, d.index_address, d.index_size,
                   declared_streams, {}, d.geometry};
